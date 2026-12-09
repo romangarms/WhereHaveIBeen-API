@@ -316,6 +316,20 @@ def health():
     return jsonify({"status": "healthy", "service": "WhereHaveIBeen UserManagementAPI"})
 
 
+STATS_CORS_ORIGINS = {"https://romangarms.com", "https://www.romangarms.com"}
+
+
+@app.route('/api/stats', methods=['GET'])
+def stats():
+    """Public aggregate count of active accounts, read by the portfolio site's projects page."""
+    resp = jsonify({"users": User.query.filter_by(is_active=True).count()})
+    origin = request.headers.get('Origin')
+    if origin in STATS_CORS_ORIGINS:
+        resp.headers['Access-Control-Allow-Origin'] = origin
+    resp.headers['Vary'] = 'Origin'
+    return resp
+
+
 @app.route('/api/aggregate-roads', methods=['GET'])
 def aggregate_roads():
     """

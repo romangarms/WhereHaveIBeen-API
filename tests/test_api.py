@@ -322,3 +322,16 @@ def test_202_body_carries_progress_when_available(client, fake_recorder):
         if client.get("/api/me/track?device=phone&buffer_m=1234", headers=basic("alice")).status_code == 200:
             break
         time.sleep(0.1)
+
+
+def test_stats_counts_active_users_only(client):
+    r = client.get("/api/stats")
+    assert r.status_code == 200
+    assert r.get_json() == {"users": 1}
+
+
+def test_stats_cors_allows_only_the_portfolio_site(client):
+    r = client.get("/api/stats", headers={"Origin": "https://romangarms.com"})
+    assert r.headers["Access-Control-Allow-Origin"] == "https://romangarms.com"
+    r = client.get("/api/stats", headers={"Origin": "https://evil.example"})
+    assert "Access-Control-Allow-Origin" not in r.headers

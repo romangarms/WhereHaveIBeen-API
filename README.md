@@ -28,7 +28,7 @@ This API provides:
 ```
 
 **Routing:**
-- `/api/register`, `/api/health`, `/api/delete-account`, `/api/me/*`, `/api/aggregate-roads` → UserManagementAPI
+- `/api/register`, `/api/health`, `/api/stats`, `/api/delete-account`, `/api/me/*`, `/api/aggregate-roads` → UserManagementAPI
 - `/auth/verify` → UserManagementAPI (ForwardAuth endpoint, internal only)
 - `/pub`, `/api/0/*` → OwnTracks Recorder (protected by ForwardAuth)
 
@@ -109,6 +109,14 @@ curl -u testuser:SecurePass123! https://your.domain.com/api/0/last
 ```
 GET /api/health
 ```
+
+### Stats
+
+```
+GET /api/stats
+```
+
+Returns `{"users": <active account count>}`. Public, and CORS-enabled for `https://romangarms.com`.
 
 ### ForwardAuth (Internal)
 
