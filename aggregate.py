@@ -114,7 +114,9 @@ def compute_union():
         except Exception as e:
             log.warning("aggregate: list_devices failed for %s: %s", user, e)
             continue
-        for device in devices:
+        app_covered = set()
+        for device in recorder.app_devices_first(devices):
+            app_device = recorder.is_app_device(device)
             # Buffer each person's track separately -> fetch all their windows,
             # build segments, and keep them grouped (we union everything at the
             # end; per-segment buffering already preserves per-person ordering).
@@ -125,6 +127,13 @@ def compute_union():
                     log.warning("aggregate: fetch failed %s/%s %s..%s: %s",
                                 user, device, f_dt, t_dt, e)
                     continue
+                days = {imports.bucket(p["tst"]) for p in pts if p.get("tst") is not None}
+                buckets |= days
+                if app_device:
+                    app_covered |= days
+                else:
+                    pts = [p for p in pts if p.get("tst") is None
+                           or imports.bucket(p["tst"]) not in app_covered]
                 if not pts:
                     continue
                 for p in pts:
@@ -133,8 +142,6 @@ def compute_union():
                         max_vel = v
                     if a is not None and a > max_alt:
                         max_alt = a
-                    if p.get("tst") is not None:
-                        buckets.add(imports.bucket(p["tst"]))
                 all_segments.extend(filter_to_segments(pts))
 
     # Imported history joins under the same recorder-wins rule as the per-user

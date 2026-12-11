@@ -944,11 +944,16 @@ def compute_personal(username, devices, sources, imports_fp, year, progress=None
         progress.update(stage="fetching", done=0, total=0)
     streams = []
     covered = set()
+    app_covered = set()
     history_before = False
-    for device in devices:
+    for device in recorder.app_devices_first(devices):
         pts, cov, earlier = _fetch_device(user, device, start_ts, end_ts, progress)
         covered |= cov
         history_before |= earlier
+        if recorder.is_app_device(device):
+            app_covered |= cov
+        else:
+            pts = [p for p in pts if imports.bucket(p.fix.tst) not in app_covered]
         if pts:
             streams.append(Stream(device, pts))
     for source in sources:

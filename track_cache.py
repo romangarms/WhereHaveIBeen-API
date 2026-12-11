@@ -13,6 +13,12 @@ Imported history (imports.py) joins each entry as pseudo-devices named
 window, skipping every overlap bucket (UTC day) the recorder has a fix in, so
 OwnTracks wins wherever it was recording. The imports fingerprint is part of
 the cache key, so changing an import starts a fresh entry.
+
+Among recorder devices, the WhereHaveIBeen app's own (recorder.is_app_device)
+win the same way: they are fetched first, and another device's fixes are
+dropped on any UTC day an app device has a fix. An open-ended entry that has
+already folded another device's fixes into a day the app later covers cannot
+take them back out, so update raises StaleEntry and the entry is rebuilt.
 """
 
 import hashlib
@@ -77,6 +83,10 @@ _entries = {}
 _indexes = {}
 
 
+class StaleEntry(Exception):
+    """An app device now covers a day whose fallback-device fixes are already folded in."""
+
+
 class Spec:
     """Identifies one cache entry."""
 
@@ -121,6 +131,8 @@ class Entry:
         self.earliest_tst = None
         self.latest_recorder_tst = None
         self.import_stats = {s: {"points": 0, "skipped": 0} for s in spec.import_sources}
+        # Buckets holding folded fixes from recorder devices that are not app devices.
+        self.fallback_buckets = set()
         # In-memory only: when the recorder last confirmed there is nothing
         # newer, and the serialized response for the current content.
         self.checked_at = 0.0
@@ -142,6 +154,7 @@ class Entry:
             "earliest_tst": self.earliest_tst,
             "latest_recorder_tst": self.latest_recorder_tst,
             "import_stats": self.import_stats,
+            "fallback_buckets": sorted(self.fallback_buckets),
             "trackers": {d: t.to_state() for d, t in self.trackers.items()},
             "driving": shapely.to_wkb(self.driving) if self.driving is not None else None,
             "flights_buffer": (shapely.to_wkb(self.flights_buffer)
@@ -155,6 +168,8 @@ class Entry:
     def from_disk(cls, spec, data):
         if data.get("fingerprint") != PARAMS_FINGERPRINT:
             return None
+        if "fallback_buckets" not in data and any(recorder.is_app_device(d) for d in spec.devices):
+            return None
         e = cls(spec)
         e.created_at = data["created_at"]
         e.computed_at = data["computed_at"]
@@ -162,6 +177,7 @@ class Entry:
         e.earliest_tst = data.get("earliest_tst")
         e.latest_recorder_tst = data.get("latest_recorder_tst")
         e.import_stats = data.get("import_stats", e.import_stats)
+        e.fallback_buckets = set(data.get("fallback_buckets", ()))
         e.checked_at = e.computed_at or 0.0
         e.trackers = {d: track.DeviceTracker.from_state(s, FLIGHT_PARAMS)
                       for d, s in data["trackers"].items()}
@@ -358,6 +374,7 @@ def update(entry, now_ts):
     covered = set()
     if latest_recorder is not None:
         covered.add(imports.bucket(latest_recorder))
+    app_covered = set()
     fetched = 0
     changed = False
 
@@ -371,7 +388,7 @@ def update(entry, now_ts):
             track.add_heat_cells(fixes, entry.cells, FLIGHT_PARAMS.acc_max_m)
 
     plan = []
-    for device in spec.devices:
+    for device in recorder.app_devices_first(spec.devices):
         months = recorder.list_rec_months(user, device)
         if not months:
             continue
@@ -397,9 +414,19 @@ def update(entry, now_ts):
                 # Fixes outside the window (the fetch margin) still prove the
                 # recorder was running that day.
                 imports.covered_buckets(fixes, covered)
+                app_device = recorder.is_app_device(device)
+                if app_device:
+                    days = imports.covered_buckets(fixes)
+                    if days & entry.fallback_buckets:
+                        raise StaleEntry(spec.key)
+                    app_covered |= days
+                else:
+                    fixes = [f for f in fixes if imports.bucket(f.tst) not in app_covered]
                 fixes = [f for f in fixes if f.tst <= upper and (
                     lower is None or f.tst > lower or (lower_inclusive and f.tst == lower))]
                 if fixes:
+                    if not app_device:
+                        imports.covered_buckets(fixes, entry.fallback_buckets)
                     fetched += len(fixes)
                     latest_recorder = (fixes[-1].tst if latest_recorder is None
                                        else max(latest_recorder, fixes[-1].tst))
@@ -590,7 +617,14 @@ def _lock_for(key):
 def _run_background(entry, lock):
     key = entry.spec.key
     try:
-        update(entry, time.time())
+        try:
+            update(entry, time.time())
+        except StaleEntry:
+            log.info("track_cache: rebuilding %s/%s for app-device coverage",
+                     entry.spec.username, key)
+            entry = Entry(entry.spec)
+            _computing[key] = entry
+            update(entry, time.time())
         save_entry(entry)
     except Exception as e:
         log.exception("track_cache: background compute failed for %s", key)
@@ -638,9 +672,15 @@ def get_or_compute(spec, refresh=False):
 
         if inline:
             entry = entry or Entry(spec)
-            update(entry, now)
-            save_entry(entry)
-            return "ok", entry
+            try:
+                update(entry, now)
+                save_entry(entry)
+                return "ok", entry
+            except StaleEntry:
+                log.info("track_cache: rebuilding %s/%s for app-device coverage",
+                         spec.username, spec.key)
+                delete_entry(spec)
+                entry = None
 
         err = _errors.pop(spec.key, None)
         if err is not None:

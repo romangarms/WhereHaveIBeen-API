@@ -20,6 +20,12 @@ RECORDER_TIMEOUT = Config.RECORDER_TIMEOUT
 # route (local testing against production); unset on the docker network.
 RECORDER_AUTH = Config.RECORDER_AUTH
 
+# Devices the WhereHaveIBeen iOS app uploads as. On any UTC day one of them
+# has a fix, the account's other devices are dropped for that day, so a phone
+# running both the app and OwnTracks counts once while OwnTracks stays a
+# fallback for days the app missed.
+APP_DEVICE_PREFIX = "whib-"
+
 _REC_MONTH = re.compile(r'(\d{4})-(\d{2})\.rec$')
 _TIME_FMT = "%Y-%m-%dT%H:%M:%S"
 
@@ -28,6 +34,16 @@ class RecorderError(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
         self.status = status
+
+
+def is_app_device(device):
+    return device.lower().startswith(APP_DEVICE_PREFIX)
+
+
+def app_devices_first(devices):
+    """Callers rely on this order: every app-device day is known before any
+    other device's fixes are folded in."""
+    return sorted(devices, key=lambda d: not is_app_device(d))
 
 
 def get(path, **params):
