@@ -6,6 +6,7 @@ OwnTracks Basic Auth credentials against the SQLite database.
 """
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ import google_timeline
 import imports
 import recorder
 import track_cache
+import wrapped
 
 logging.basicConfig(level=Config.LOG_LEVEL, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -302,6 +304,92 @@ def me_import_delete(source):
         track_cache.clear_user(user.username)
         app.logger.info(f"imports: {user.username} removed {source}")
     return jsonify({"removed": removed}), 200
+
+
+def _wrapped_year():
+    """?year=, default the current year in the Wrapped time zone. Raises _BadRequest."""
+    current = datetime.now(wrapped.tz()).year
+    raw = request.args.get('year', str(current))
+    try:
+        year = int(raw)
+    except ValueError:
+        raise _BadRequest("year must be an integer")
+    if not 2015 <= year <= current:
+        raise _BadRequest("year out of range")
+    return year
+
+
+def _wrapped_response(status, value, kind, username):
+    if status == "computing":
+        body = {"status": "computing"}
+        if value:
+            body["progress"] = value
+        resp = jsonify(body)
+        resp.headers['Retry-After'] = str(wrapped.RETRY_AFTER_SECONDS)
+        return resp, 202
+    if status == "error":
+        app.logger.error(f"wrapped {kind}: compute failed for {username}: {value}")
+        return jsonify({"error": "Computation failed, retry to start again"}), 502
+    body = json.dumps(value, separators=(',', ':')).encode()
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    return _cached_json(body, etag, False)
+
+
+@app.route('/api/me/wrapped', methods=['GET'])
+def me_wrapped():
+    """The authenticated account's year in review. Never another account's."""
+    user, denied = _require_user()
+    if denied:
+        return denied
+    try:
+        year = _wrapped_year()
+        devices = _user_devices(user)
+    except _BadRequest as e:
+        return jsonify({"error": str(e)}), 400
+    except recorder.RecorderError as e:
+        app.logger.error(f"wrapped: recorder error for {user.username}: {e}")
+        return jsonify({"error": "Location recorder unavailable"}), 502
+    sources = sorted(imports.list_imports(user.username))
+    if not devices and not sources:
+        return jsonify({"year": year, "empty": True}), 200
+    status, value = wrapped.get_personal(user.username, devices, sources,
+                                         imports.fingerprint(user.username), year,
+                                         refresh=request.args.get('refresh') == '1')
+    if status == "ok":
+        group = wrapped.load_group(year)
+        value = dict(value, ranks=wrapped.ranks_for(value, group["private"]) if group else {})
+    return _wrapped_response(status, value, "personal", user.username)
+
+
+def _wrapped_accounts():
+    """(username, devices, import sources, imports fingerprint) per active account."""
+    accounts = []
+    for u in User.query.filter_by(is_active=True).all():
+        try:
+            devices = recorder.list_devices(u.username.lower())
+        except recorder.RecorderError as e:
+            app.logger.warning(f"wrapped group: skipping {u.username}: {e}")
+            continue
+        sources = sorted(imports.list_imports(u.username))
+        accounts.append((u.username, devices, sources, imports.fingerprint(u.username)))
+    return accounts
+
+
+@app.route('/api/wrapped/group', methods=['GET'])
+def wrapped_group():
+    """
+    Group totals for the year over every active account. Only sums and
+    counts, each withheld below WRAPPED_MIN_GROUP contributors; no usernames.
+    """
+    user, denied = _require_user()
+    if denied:
+        return denied
+    try:
+        year = _wrapped_year()
+    except _BadRequest as e:
+        return jsonify({"error": str(e)}), 400
+    status, value = wrapped.get_group(_wrapped_accounts, year)
+    return _wrapped_response(status, value, "group", user.username)
 
 
 @app.errorhandler(413)

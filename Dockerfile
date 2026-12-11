@@ -17,6 +17,9 @@ COPY track.py .
 COPY track_cache.py .
 COPY imports.py .
 COPY google_timeline.py .
+COPY places.py .
+COPY wrapped.py .
+COPY geodata/ geodata/
 
 # Create directory for database
 RUN mkdir -p /opt/usermanagement/database

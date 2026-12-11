@@ -1,0 +1,17 @@
+[
+  {
+    "id": "hwy9",
+    "name": "Highway 9",
+    "line": "hwy9.geojson",
+    "finish": {"name": "Skidpad", "lat": 37.245193, "lon": -122.145002},
+    "sides": [
+      {"id": "santa-cruz", "name": "Santa Cruz side", "lat": 37.1266, "lon": -122.1222},
+      {"id": "san-jose", "name": "San Jose side", "lat": 37.2638, "lon": -122.0230}
+    ],
+    "touch_m": 700,
+    "corridor_m": 400,
+    "min_leg_km": 6,
+    "merge_km": 8,
+    "window_s": 5400
+  }
+]

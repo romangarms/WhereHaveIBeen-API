@@ -62,3 +62,11 @@ class Config:
     IMPORT_DIR = os.getenv('IMPORT_DIR', '/data/imports')
     # Upload cap for one export file; the whole body is decoded in memory.
     IMPORT_MAX_BYTES = int(os.getenv('IMPORT_MAX_BYTES', 64 * 1024 * 1024))
+
+    # --- Year in review (/api/me/wrapped, /api/wrapped/group) ---
+    # Day/month boundaries for every account.
+    WRAPPED_TZ = os.getenv('WRAPPED_TZ', 'America/Los_Angeles')
+    # How long a summary of the current year is served before recomputing.
+    WRAPPED_TTL_SECONDS = int(os.getenv('WRAPPED_TTL_SECONDS', 6 * 3600))
+    # Group figures with fewer contributing accounts than this are withheld.
+    WRAPPED_MIN_GROUP = int(os.getenv('WRAPPED_MIN_GROUP', 3))

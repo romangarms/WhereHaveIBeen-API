@@ -149,6 +149,9 @@ All via environment variables (see `.env.example`):
 | `TRACK_MIN_REFRESH_SECONDS` | `15` | Open-ended entries validated this recently skip the `/api/0/last` freshness probe. Responses carry `ETag` + `Cache-Control: private, no-cache`; `If-None-Match` gets a `304`. |
 | `IMPORT_DIR` | `/data/imports` | Imported history (`<dir>/<username>/<source>.pkl` + `.json` meta). On the `/data` volume. |
 | `IMPORT_MAX_BYTES` | `64 MB` | Cap on one uploaded export; the body is decoded in memory. |
+| `WRAPPED_TZ` | `America/Los_Angeles` | Day/month/year boundaries for the year in review. |
+| `WRAPPED_TTL_SECONDS` | `21600` | A summary of the current year is served this long, then refreshed in the background (stale served meanwhile). Past years never expire. |
+| `WRAPPED_MIN_GROUP` | `3` | Group figures with fewer contributing accounts are withheld (`null`). |
 
 ## Key Design Decisions
 
@@ -159,3 +162,49 @@ All via environment variables (see `.env.example`):
 - **Per-user endpoints (`/api/me/devices`, `/api/me/track`, `/api/me/heatmap`)** — the recorder is only ever queried for the authenticated username. Geometry comes from `track.py` (episodic flight detection ported from the web app's `detectFlights`, buffer + dissolve in local AEQD projections); `track_cache.py` keeps one pickled entry per (user, devices, buffer, range) and extends open-ended entries incrementally by holding the streaming `DeviceTracker` state. `recorder.py` always passes `from`, because the recorder defaults an omitted `from` to six hours ago, and finds the start of history from the device's `YYYY-MM.rec` listing.
 - **Single `users` table** — flat schema with `username`, `password_hash`, `owntracks_device`, `is_active`, timestamps
 - **Imported history (`/api/me/imports/*`)** — `google_timeline.py` turns a Google Maps Timeline export into Fixes (timelinePath first; visit/activity places only for spans no path point covers, since those are often hundreds of km off; single-point spikes dropped). `imports.py` stores them per user and `track_cache.update` feeds them as a pseudo-device `import:<source>` after the recorder fixes, skipping any UTC day the recorder has a fix on, so OwnTracks always wins on overlap. The import fingerprint is part of every cache key, so an upload or delete starts fresh entries; imported fixes carry no vel/alt and rely on the 100 km jump rule for flights.
+
+## Year in review ("Wrapped")
+
+- `GET /api/me/wrapped?year=YYYY` — the authenticated account's year: distance by
+  month/weekday/hour, longest drive, busiest day, top recorded road speed,
+  highway traffic minutes, highest point, flights, towns/regions/countries,
+  furthest point from home, route runs (Highway 9 to Skidpad), and "new roads"
+  (this year's 500 m corridor minus the cached corridor of all earlier history).
+  `202` + progress while computing (always in a background thread), `ranks`
+  ("top N%") attached when the group stats exist and have ≥5 contributors.
+- `GET /api/wrapped/group?year=YYYY` — totals over active accounts with ≥14 days
+  and ≥50 km that year. Only sums/counts, each gated on `WRAPPED_MIN_GROUP`
+  contributors; no usernames, no single-person maxima. The per-account values
+  used for ranks are kept in the cache file and never served.
+- Each highlight carries the map track behind it (`[[lon, lat], ...]` polylines,
+  split at 20 min gaps / 50 km jumps, thinned to ≤500 points): longest drive,
+  busiest day, the drive with the top speed (+ `top_point`), the worst traffic
+  day (+ red `jams` segments), every route run (≤120 points each, + the route's
+  `finish_point`), furthest-point day, the hour around the highest point, and the
+  longest flight's line. `places.pins` (GeoNames town coordinates, aligned with
+  `places.keys`), `places.top[].lat/lon` and `places.heat` (`[lon, lat, days]`
+  per 0.01° cell, top 4,000) feed the pin and heat maps. ~170 KB per summary.
+  The group's `top_cities` get town coordinates from those pins, and each group
+  route carries its public road `line` + `finish_point` (no one's tracks).
+- `coverage.first_year` (and `new_roads.first_year`) is true when the account has
+  no recorder month file or imported fix before the year. Then "new roads" is the
+  whole year's corridor (the prior-history track is not even fetched) and the page
+  says "Every road was new" instead of a new-road figure, and outlines the days
+  before the first fix. Accounts with <14 days or <50 km are left out of group
+  totals and ranks but still get their own story.
+- Code: `wrapped.py` (stats, route detection, cache), `places.py` (offline
+  nearest-town lookup). Cache: `<TRACK_CACHE_DIR>/<user>/wrapped-<year>.json`
+  and `<TRACK_CACHE_DIR>/_group/wrapped-<year>.json`.
+- Data (in `geodata/`; `data/` is gitignored): `geodata/places.tsv.gz` (GeoNames cities1000, CC BY 4.0, rebuilt with
+  `scripts/build_places.py`; towns under 5,000 people are skipped at load),
+  `geodata/routes.json` + `geodata/hwy9.geojson` (Hwy 9 Santa Cruz–Saratoga from
+  OpenStreetMap, ODbL). A run = an outing that reaches the finish (a fix within
+  `touch_m`, or a straight hop between two corridor fixes passing within it) and
+  drives ≥ `min_leg_km` of corridor up or down; touches merge unless the driver
+  got `merge_km` away in between, so up one side and down the other is one run.
+- Most phones report in iOS significant-change mode (~5 min / ~4 km between fixes
+  while driving), which is why runs interpolate instead of using checkpoints,
+  speeds are "fastest recorded" and must be corroborated by a neighbouring fix,
+  speeds over 200 km/h (and anything within 30 min of one) count as a train, and
+  traffic needs the phone's `motionactivities`. Imported history has no real
+  speed, so it never feeds speed or traffic.
