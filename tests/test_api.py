@@ -335,3 +335,20 @@ def test_stats_cors_allows_only_the_portfolio_site(client):
     assert r.headers["Access-Control-Allow-Origin"] == "https://romangarms.com"
     r = client.get("/api/stats", headers={"Origin": "https://evil.example"})
     assert "Access-Control-Allow-Origin" not in r.headers
+
+
+def test_demo_accounts_stay_out_of_cross_user_totals(client, monkeypatch, flask_app):
+    import app as app_module
+    monkeypatch.setattr(app_module.Config, "DEMO_USERS", frozenset({"alice"}))
+    assert client.get("/api/stats").get_json() == {"users": 0}
+    with flask_app.app_context():
+        monkeypatch.setattr(recorder, "list_devices", lambda user: ["phone"])
+        assert [a[0] for a in app_module._wrapped_accounts()] == []
+
+    fetched = []
+    monkeypatch.setattr(aggregate.Config, "DEMO_USERS", frozenset({"alice"}))
+    monkeypatch.setattr(recorder, "list_users", lambda: ["alice", "carol"])
+    monkeypatch.setattr(recorder, "list_devices", lambda user: fetched.append(user) or [])
+    monkeypatch.setattr(imports, "usernames", lambda: [])
+    aggregate.compute_union()
+    assert fetched == ["carol"]

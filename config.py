@@ -23,6 +23,11 @@ class Config:
     SQLALCHEMY_DATABASE_URI = f'sqlite:///{SQLALCHEMY_DATABASE_PATH}'
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
+    # Accounts holding made-up history (the App Store review account). They
+    # work like any account but stay out of everything summed across users.
+    DEMO_USERS = frozenset(
+        u.strip().lower() for u in os.getenv('DEMO_USERS', 'appreview').split(',') if u.strip())
+
     # Logging
     LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
 

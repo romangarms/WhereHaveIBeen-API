@@ -365,6 +365,8 @@ def _wrapped_accounts():
     """(username, devices, import sources, imports fingerprint) per active account."""
     accounts = []
     for u in User.query.filter_by(is_active=True).all():
+        if u.username.lower() in Config.DEMO_USERS:
+            continue
         # One account the cache can't hold (a username outside [A-Za-z0-9-],
         # which the per-user cache directories require) or the recorder can't
         # list must not take the whole group down.
@@ -412,7 +414,8 @@ STATS_CORS_ORIGINS = {"https://romangarms.com", "https://www.romangarms.com"}
 @app.route('/api/stats', methods=['GET'])
 def stats():
     """Public aggregate count of active accounts, read by the portfolio site's projects page."""
-    resp = jsonify({"users": User.query.filter_by(is_active=True).count()})
+    active = User.query.filter_by(is_active=True).all()
+    resp = jsonify({"users": sum(u.username.lower() not in Config.DEMO_USERS for u in active)})
     origin = request.headers.get('Origin')
     if origin in STATS_CORS_ORIGINS:
         resp.headers['Access-Control-Allow-Origin'] = origin

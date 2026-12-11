@@ -104,7 +104,7 @@ def compute_union():
     # Population-level scalars (not per-user, not attributable) for the stats panel.
     max_vel = 0.0
     max_alt = 0.0
-    users = recorder.list_users()
+    users = [u for u in recorder.list_users() if u.lower() not in Config.DEMO_USERS]
     covered = {}
     log.info("aggregate: computing over %d users", len(users))
     for user in users:
@@ -147,6 +147,8 @@ def compute_union():
     # Imported history joins under the same recorder-wins rule as the per-user
     # track, so nothing is counted twice on a day the recorder covered.
     for user in imports.usernames():
+        if user.lower() in Config.DEMO_USERS:
+            continue
         for source in imports.list_imports(user):
             fixes, _ = imports.select(imports.load_fixes(user, source), None, True,
                                       now.timestamp(), covered.get(user.lower(), set()))
