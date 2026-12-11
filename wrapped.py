@@ -50,6 +50,9 @@ MIN_GROUP = Config.WRAPPED_MIN_GROUP
 CACHE_DIR = Config.TRACK_CACHE_DIR
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "geodata")
 RETRY_AFTER_SECONDS = 2
+# How long the group compute follows an account's own running compute before
+# computing that account itself.
+PERSONAL_WAIT_S = 15 * 60
 
 FLIGHT_PARAMS = track.DEFAULT_FLIGHT_PARAMS
 KMH_80MPH = 80 * track.KM_PER_MI
@@ -915,7 +918,7 @@ def _fetch_device(user, device, start_ts, end_ts, progress):
     return [p for p in pts if start_ts <= p.fix.tst < end_ts], covered, earlier
 
 
-def _prior_geometry(username, devices, sources, imports_fp, before_ts):
+def _prior_geometry(username, devices, sources, imports_fp, before_ts, progress=None):
     """The all-history driving corridor up to before_ts, from the track cache."""
     spec = track_cache.Spec("track", username, devices, None, before_ts, NEW_ROADS_BUFFER_M,
                             import_sources=sources, imports_fp=imports_fp)
@@ -924,6 +927,9 @@ def _prior_geometry(username, devices, sources, imports_fp, before_ts):
         entry = track_cache.load_entry(spec)
         if entry is None:
             entry = track_cache.Entry(spec)
+            if progress is not None:
+                # track_cache.update reports its own progress on the entry.
+                progress["_entry"] = entry
             track_cache.update(entry, time.time())
             track_cache.save_entry(entry)
     return entry.driving
@@ -953,7 +959,7 @@ def compute_personal(username, devices, sources, imports_fp, year, progress=None
             streams.append(Stream(imports.device_name(source), points_from_fixes(fixes)))
 
     if progress is not None:
-        progress.update(stage="summarizing")
+        progress.update(stage="summarizing", done=0, total=0)
     summary, lines = summarize(streams, year, zone, places.gazetteer(), routes())
 
     if progress is not None:
@@ -963,8 +969,11 @@ def compute_personal(username, devices, sources, imports_fp, year, progress=None
         polys = track.buffer_polylines(lines, NEW_ROADS_BUFFER_M, track_cache.SIMPLIFY_M,
                                        track_cache.OUT_SIMPLIFY_M)
         year_geom = track.merge_geometry(None, polys)
-    prior = (_prior_geometry(username, devices, sources, imports_fp, start_ts)
+    prior = (_prior_geometry(username, devices, sources, imports_fp, start_ts, progress)
              if year_geom and history_before else None)
+    if progress is not None:
+        progress.pop("_entry", None)
+        progress.update(stage="finishing")
     feat, area = new_roads(year_geom, prior)
     summary["new_roads"] = {
         "area_km2": round(area, 1),
@@ -986,6 +995,52 @@ def compute_personal(username, devices, sources, imports_fp, year, progress=None
 _lock = threading.Lock()
 _running = {}   # key -> progress dict
 _errors = {}
+
+# Share of a personal compute each stage takes, measured on real accounts:
+# reading the year's fixes dominates, then (first time only) loading every
+# earlier year for "new roads". The client shows `overall`, so the bar keeps
+# moving through every stage instead of sitting full after the fetch.
+_STAGE_SPAN = {
+    "queued": (0.0, 0.02),
+    "fetching": (0.02, 0.60),
+    "summarizing": (0.60, 0.66),
+    "new roads": (0.66, 0.97),
+    "finishing": (0.97, 0.99),
+}
+
+
+def _fraction(done, total):
+    return min(1.0, done / total) if total else 0.0
+
+
+def _personal_overall(p):
+    lo, hi = _STAGE_SPAN.get(p.get("stage"), (0.0, 0.0))
+    if p.get("stage") == "fetching":
+        sub = _fraction(p.get("done", 0), p.get("total", 0))
+    elif p.get("stage") == "new roads":
+        entry = p.get("_entry")
+        ep = entry.progress if entry is not None else None
+        sub = _fraction(ep.get("done", 0), ep.get("total", 0)) if ep else 0.0
+    else:
+        sub = 0.0
+    return lo + (hi - lo) * sub
+
+
+def _overall(p):
+    if p.get("stage") == "accounts":
+        sub = p.get("_sub")
+        cur = _personal_overall(sub) if sub else 0.0
+        return _fraction(p.get("done", 0) + cur, p.get("total", 0))
+    return _personal_overall(p)
+
+
+def _snapshot(p):
+    """The progress a client sees: public fields plus `overall` in [0, 1)."""
+    if p is None:
+        return None
+    out = {k: v for k, v in p.items() if not k.startswith("_")}
+    out["overall"] = round(min(0.99, _overall(p)), 3)
+    return out
 
 
 def _fingerprint(devices, sources, imports_fp):
@@ -1057,6 +1112,7 @@ def _start(key, target, *args):
 def _compute_and_save(progress, username, devices, sources, imports_fp, year):
     t0 = time.time()
     summary = compute_personal(username, devices, sources, imports_fp, year, progress)
+    progress["stage"] = "finishing"
     _write(_personal_path(username, year), {
         "fingerprint": _fingerprint(devices, sources, imports_fp),
         "saved_at": time.time(),
@@ -1080,14 +1136,14 @@ def get_personal(username, devices, sources, imports_fp, year, refresh=False):
     with _lock:
         running = _running.get(key)
     if running is not None:
-        return "computing", dict(running)
+        return "computing", _snapshot(running)
     err = _errors.pop(key, None)
     if err is not None:
         return "error", err
     _start(key, _compute_and_save, username, devices, sources, imports_fp, year)
     with _lock:
         running = _running.get(key)
-    return "computing", dict(running) if running else None
+    return "computing", _snapshot(running)
 
 
 def _compute_group(progress, accounts, year):
@@ -1096,14 +1152,28 @@ def _compute_group(progress, accounts, year):
     summaries = []
     for username, devices, sources, imports_fp in accounts:
         try:
+            # The person who opened Wrapped usually has their own compute
+            # running already: follow it rather than doing it twice.
+            key = f"personal:{username}:{year}"
+            deadline = time.time() + PERSONAL_WAIT_S
+            while time.time() < deadline:
+                with _lock:
+                    running = _running.get(key)
+                if running is None:
+                    break
+                progress["_sub"] = running
+                time.sleep(1)
             cached = load_personal(username, devices, sources, imports_fp, year)
             if cached is not None and _fresh(cached["saved_at"], year):
                 summaries.append(cached["summary"])
             elif devices or sources:
-                summaries.append(_compute_and_save({"stage": "", "done": 0, "total": 0},
-                                                   username, devices, sources, imports_fp, year))
+                sub = {"stage": "queued", "done": 0, "total": 0}
+                progress["_sub"] = sub
+                summaries.append(_compute_and_save(sub, username, devices, sources,
+                                                   imports_fp, year))
         except Exception:  # noqa: BLE001 - one bad account must not sink the group
             log.exception("wrapped: group skipped %s", username)
+        progress.pop("_sub", None)
         progress["done"] += 1
     public, private = group_summary(summaries, year)
     for r in routes():
@@ -1129,11 +1199,11 @@ def get_group(accounts_fn, year, refresh=False):
     with _lock:
         running = _running.get(key)
     if running is not None:
-        return "computing", dict(running)
+        return "computing", _snapshot(running)
     err = _errors.pop(key, None)
     if err is not None:
         return "error", err
     _start(key, _compute_group, accounts_fn(), year)
     with _lock:
         running = _running.get(key)
-    return "computing", dict(running) if running else None
+    return "computing", _snapshot(running)

@@ -389,3 +389,54 @@ def test_first_year_flag_in_coverage(fake_history):
     fake_history.extend(_road_trip(int(datetime(2026, 10, 3, 9, tzinfo=LA).timestamp())))
     s = wrapped.compute_personal("newbie2", ["phone"], [], "", 2026)
     assert s["coverage"]["first_year"] is True
+
+
+# ---------------------------------------------------------------------------
+# Progress reporting
+# ---------------------------------------------------------------------------
+class _FakeEntry:
+    def __init__(self, done, total):
+        self.progress = {"stage": "fetching", "done": done, "total": total}
+
+
+def test_overall_progress_keeps_moving_through_every_stage():
+    seq = [
+        {"stage": "queued"},
+        {"stage": "fetching", "done": 0, "total": 12},
+        {"stage": "fetching", "done": 6, "total": 12},
+        {"stage": "fetching", "done": 12, "total": 12},
+        {"stage": "summarizing"},
+        {"stage": "new roads"},
+        {"stage": "new roads", "_entry": _FakeEntry(10, 40)},
+        {"stage": "new roads", "_entry": _FakeEntry(40, 40)},
+        {"stage": "finishing"},
+    ]
+    values = [wrapped._snapshot(p)["overall"] for p in seq]
+    assert values == sorted(values)
+    assert values[3] <= 0.6  # the fetch alone no longer reads as done
+    assert max(values) < 1.0
+    assert "_entry" not in wrapped._snapshot(seq[-2])
+
+
+def test_group_progress_counts_the_account_in_flight():
+    p = {"stage": "accounts", "done": 2, "total": 4,
+         "_sub": {"stage": "fetching", "done": 5, "total": 10}}
+    snap = wrapped._snapshot(p)
+    assert 0.5 < snap["overall"] < 0.75
+    assert "_sub" not in snap
+
+
+def test_compute_reports_stages_through_to_finishing(fake_history):
+    fake_history.extend(_road_trip(int(datetime(2025, 6, 1, 9, tzinfo=LA).timestamp())))
+    fake_history.extend(_road_trip(int(datetime(2026, 6, 1, 9, tzinfo=LA).timestamp())))
+    seen = []
+
+    class Recorder(dict):
+        def update(self, *a, **k):
+            super().update(*a, **k)
+            seen.append(self.get("stage"))
+
+    p = Recorder(stage="queued", done=0, total=0)
+    wrapped.compute_personal("stages", ["phone"], [], "", 2026, p)
+    assert seen[0] == "fetching" and seen[-1] == "finishing"
+    assert "new roads" in seen and "_entry" not in p
