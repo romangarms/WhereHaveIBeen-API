@@ -365,13 +365,15 @@ def _wrapped_accounts():
     """(username, devices, import sources, imports fingerprint) per active account."""
     accounts = []
     for u in User.query.filter_by(is_active=True).all():
+        # One account the cache can't hold (a username outside [A-Za-z0-9-],
+        # which the per-user cache directories require) or the recorder can't
+        # list must not take the whole group down.
         try:
             devices = recorder.list_devices(u.username.lower())
-        except recorder.RecorderError as e:
+            sources = sorted(imports.list_imports(u.username))
+            accounts.append((u.username, devices, sources, imports.fingerprint(u.username)))
+        except (recorder.RecorderError, ValueError) as e:
             app.logger.warning(f"wrapped group: skipping {u.username}: {e}")
-            continue
-        sources = sorted(imports.list_imports(u.username))
-        accounts.append((u.username, devices, sources, imports.fingerprint(u.username)))
     return accounts
 
 

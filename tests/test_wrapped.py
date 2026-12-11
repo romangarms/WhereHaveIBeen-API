@@ -440,3 +440,28 @@ def test_compute_reports_stages_through_to_finishing(fake_history):
     wrapped.compute_personal("stages", ["phone"], [], "", 2026, p)
     assert seen[0] == "fetching" and seen[-1] == "finishing"
     assert "new roads" in seen and "_entry" not in p
+
+
+def test_group_skips_accounts_the_cache_cannot_hold(client, flask_app, monkeypatch):
+    from models import User, db
+    from auth import hash_password
+    with flask_app.app_context():
+        db.session.add(User(username="Under_score", password_hash=hash_password("CorrectHorse123"),
+                            owntracks_device="phone"))
+        db.session.commit()
+    try:
+        monkeypatch.setattr(wrapped.recorder, "list_devices", lambda user: ["phone"])
+        seen = {}
+
+        def fake_get_group(accounts_fn, year, refresh=False):
+            seen["accounts"] = [a[0] for a in accounts_fn()]
+            return "ok", {"year": year, "contributors": 0}
+
+        monkeypatch.setattr(wrapped, "get_group", fake_get_group)
+        r = client.get("/api/wrapped/group?year=2026", headers=basic("alice"))
+        assert r.status_code == 200
+        assert "alice" in seen["accounts"] and "Under_score" not in seen["accounts"]
+    finally:
+        with flask_app.app_context():
+            User.query.filter_by(username="Under_score").delete()
+            db.session.commit()
