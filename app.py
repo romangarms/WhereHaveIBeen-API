@@ -19,7 +19,7 @@ from datetime import datetime
 from config import Config
 
 from models import db, User
-from auth import hash_password, verify_password, validate_password
+from auth import hash_password, password_matches, validate_password
 import aggregate
 import google_timeline
 import imports
@@ -95,12 +95,14 @@ def _basic_auth_user():
     try:
         decoded = base64.b64decode(auth_header[6:]).decode('utf-8')
         username, password = decoded.split(':', 1)
+        # Autofill can add a space; usernames never contain whitespace.
+        username = username.strip()
     except (ValueError, UnicodeDecodeError):
         return None
     if not username or not password:
         return None
     user = User.query.filter_by(username=username).first()
-    if not user or not verify_password(password, user.password_hash):
+    if not user or not password_matches(password, user.password_hash):
         return None
     return user
 
@@ -474,6 +476,8 @@ def auth_verify():
         encoded_credentials = auth_header[6:]  # Remove 'Basic ' prefix
         decoded = base64.b64decode(encoded_credentials).decode('utf-8')
         username, password = decoded.split(':', 1)
+        # Autofill can add a space; usernames never contain whitespace.
+        username = username.strip()
     except (ValueError, UnicodeDecodeError):
         return '', 401
 
@@ -483,7 +487,7 @@ def auth_verify():
     # Find user in database
     user = User.query.filter_by(username=username).first()
 
-    if not user or not verify_password(password, user.password_hash):
+    if not user or not password_matches(password, user.password_hash):
         app.logger.warning(f"ForwardAuth: Failed auth for username: {username}")
         return '', 401
 
@@ -518,7 +522,7 @@ def auth_verify():
     if forwarded_path.startswith('/api/0/'):
         requested_users = parse_qs(forwarded_parts.query).get('user', [])
         # Recorder folds usernames to lowercase, so compare case-insensitively.
-        if len(requested_users) != 1 or requested_users[0].lower() != username.lower():
+        if len(requested_users) != 1 or requested_users[0].strip().lower() != username.lower():
             app.logger.warning(
                 f"ForwardAuth: {username} denied cross-account read "
                 f"(uri={forwarded_uri!r})"
@@ -579,7 +583,9 @@ def register():
         return jsonify({"error": "No data provided"}), 400
 
     username = data.get('username', '').strip()
-    password = data.get('password', '')
+    # Trimmed so an autofilled trailing space never becomes part of the
+    # password (login forgives it either way; see auth.password_matches).
+    password = data.get('password', '').strip()
     device = data.get('device', 'phone').strip()
 
     # Validate username
@@ -642,7 +648,7 @@ def delete_account():
         return jsonify({"error": "Username and password required"}), 400
 
     user = User.query.filter_by(username=username).first()
-    if not user or not verify_password(password, user.password_hash):
+    if not user or not password_matches(password, user.password_hash):
         return jsonify({"error": "Invalid credentials"}), 401
 
     try:

@@ -38,6 +38,22 @@ def verify_password(password, password_hash):
         return False
 
 
+def password_matches(password, password_hash):
+    """
+    verify_password, forgiving stray whitespace at either end.
+
+    Browser autofill sometimes adds a trailing space. The password is tried
+    exactly as typed first, so a password that was saved with surrounding
+    whitespace (registered before signup trimmed it, and still sent that way
+    by the user's phone) keeps working; only if that fails and the input has
+    whitespace at an end is the trimmed form tried.
+    """
+    if verify_password(password, password_hash):
+        return True
+    trimmed = (password or "").strip()
+    return bool(trimmed) and trimmed != password and verify_password(trimmed, password_hash)
+
+
 def validate_password(password):
     """
     Validate password strength.
