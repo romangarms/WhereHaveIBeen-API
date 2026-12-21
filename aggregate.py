@@ -130,10 +130,11 @@ def compute_union():
                 days = {imports.bucket(p["tst"]) for p in pts if p.get("tst") is not None}
                 buckets |= days
                 if app_device:
-                    app_covered |= days
+                    recorder.app_buckets((p["tst"] for p in pts if p.get("tst") is not None),
+                                         app_covered)
                 else:
                     pts = [p for p in pts if p.get("tst") is None
-                           or imports.bucket(p["tst"]) not in app_covered]
+                           or recorder.app_bucket(p["tst"]) not in app_covered]
                 if not pts:
                     continue
                 for p in pts:

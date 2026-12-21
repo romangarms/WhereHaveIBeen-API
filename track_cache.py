@@ -15,10 +15,14 @@ OwnTracks wins wherever it was recording. The imports fingerprint is part of
 the cache key, so changing an import starts a fresh entry.
 
 Among recorder devices, the WhereHaveIBeen app's own (recorder.is_app_device)
-win the same way: they are fetched first, and another device's fixes are
-dropped on any UTC day an app device has a fix. An open-ended entry that has
-already folded another device's fixes into a day the app later covers cannot
-take them back out, so update raises StaleEntry and the entry is rebuilt.
+win per UTC hour (recorder.app_bucket): they are fetched first, and another
+device's fixes are dropped in any hour an app device has a fix. In an
+open-ended entry the other devices' fixes for an hour are only decided once
+the hour has been over for APP_SETTLE_S (entry.fallback_through), so the app's
+next upload is not raced at the top of every hour. An entry that has already
+folded another device's fixes into an hour the app later covers (a late queue
+flush) cannot take them back out, so update raises StaleEntry and the entry is
+rebuilt.
 """
 
 import hashlib
@@ -58,6 +62,9 @@ FETCH_WORKERS = 4
 # The recorder reads from/to as UTC but at minute granularity; fetch wider and
 # bound by tst exactly.
 FETCH_MARGIN = timedelta(days=1)
+# How long after an hour ends the app gets to upload into it before the
+# account's other devices' fixes for that hour are decided.
+APP_SETTLE_S = 30 * 60
 SIMPLIFY_M = 15.0
 OUT_SIMPLIFY_M = 30.0
 DEFAULT_BUFFER_M = 500
@@ -81,6 +88,18 @@ _computing = {}
 _errors = {}
 _entries = {}
 _indexes = {}
+
+
+def _has_app(spec):
+    return any(recorder.is_app_device(d) for d in spec.devices)
+
+
+def _settled_to(spec, now_ts):
+    """Exclusive tst bound up to which the non-app devices' fixes can be
+    decided, or None when they are decided as they arrive."""
+    if not (spec.open_ended and _has_app(spec)):
+        return None
+    return recorder.app_bucket(now_ts - APP_SETTLE_S) * recorder.APP_BUCKET_S
 
 
 class StaleEntry(Exception):
@@ -131,8 +150,11 @@ class Entry:
         self.earliest_tst = None
         self.latest_recorder_tst = None
         self.import_stats = {s: {"points": 0, "skipped": 0} for s in spec.import_sources}
-        # Buckets holding folded fixes from recorder devices that are not app devices.
-        self.fallback_buckets = set()
+        # App buckets (hours) holding folded fixes from recorder devices that
+        # are not app devices, and the tst before which those devices' fixes
+        # have all been decided (open-ended entries with an app device only).
+        self.fallback_hours = set()
+        self.fallback_through = None
         # In-memory only: when the recorder last confirmed there is nothing
         # newer, and the serialized response for the current content.
         self.checked_at = 0.0
@@ -154,7 +176,8 @@ class Entry:
             "earliest_tst": self.earliest_tst,
             "latest_recorder_tst": self.latest_recorder_tst,
             "import_stats": self.import_stats,
-            "fallback_buckets": sorted(self.fallback_buckets),
+            "fallback_hours": sorted(self.fallback_hours),
+            "fallback_through": self.fallback_through,
             "trackers": {d: t.to_state() for d, t in self.trackers.items()},
             "driving": shapely.to_wkb(self.driving) if self.driving is not None else None,
             "flights_buffer": (shapely.to_wkb(self.flights_buffer)
@@ -168,7 +191,7 @@ class Entry:
     def from_disk(cls, spec, data):
         if data.get("fingerprint") != PARAMS_FINGERPRINT:
             return None
-        if "fallback_buckets" not in data and any(recorder.is_app_device(d) for d in spec.devices):
+        if "fallback_hours" not in data and _has_app(spec):
             return None
         e = cls(spec)
         e.created_at = data["created_at"]
@@ -177,7 +200,8 @@ class Entry:
         e.earliest_tst = data.get("earliest_tst")
         e.latest_recorder_tst = data.get("latest_recorder_tst")
         e.import_stats = data.get("import_stats", e.import_stats)
-        e.fallback_buckets = set(data.get("fallback_buckets", ()))
+        e.fallback_hours = set(data.get("fallback_hours", ()))
+        e.fallback_through = data.get("fallback_through")
         e.checked_at = e.computed_at or 0.0
         e.trackers = {d: track.DeviceTracker.from_state(s, FLIGHT_PARAMS)
                       for d, s in data["trackers"].items()}
@@ -375,6 +399,12 @@ def update(entry, now_ts):
     if latest_recorder is not None:
         covered.add(imports.bucket(latest_recorder))
     app_covered = set()
+    settled_to = _settled_to(spec, now_ts)
+    if settled_to is not None and entry.fallback_through is not None:
+        fb_lower, fb_inclusive = entry.fallback_through, True
+    else:
+        fb_lower, fb_inclusive = lower, lower_inclusive
+    fetch_lower = lower if fb_lower is None or lower is None else min(lower, fb_lower)
     fetched = 0
     changed = False
 
@@ -393,8 +423,8 @@ def update(entry, now_ts):
         if not months:
             continue
         start = recorder.month_start(*months[0])
-        if lower is not None:
-            start = max(start, _dt(lower))
+        if fetch_lower is not None:
+            start = max(start, _dt(fetch_lower))
         # .rec files are per month, so nothing exists past the last one.
         end = min(_dt(upper), recorder.month_start(*months[-1]) + timedelta(days=32))
         if start >= end:
@@ -416,17 +446,19 @@ def update(entry, now_ts):
                 imports.covered_buckets(fixes, covered)
                 app_device = recorder.is_app_device(device)
                 if app_device:
-                    days = imports.covered_buckets(fixes)
-                    if days & entry.fallback_buckets:
+                    hours = recorder.app_buckets(f.tst for f in fixes)
+                    if hours & entry.fallback_hours:
                         raise StaleEntry(spec.key)
-                    app_covered |= days
+                    app_covered |= hours
+                    lo, lo_inclusive, hi = lower, lower_inclusive, None
                 else:
-                    fixes = [f for f in fixes if imports.bucket(f.tst) not in app_covered]
-                fixes = [f for f in fixes if f.tst <= upper and (
-                    lower is None or f.tst > lower or (lower_inclusive and f.tst == lower))]
+                    fixes = [f for f in fixes if recorder.app_bucket(f.tst) not in app_covered]
+                    lo, lo_inclusive, hi = fb_lower, fb_inclusive, settled_to
+                fixes = [f for f in fixes if f.tst <= upper and (hi is None or f.tst < hi) and (
+                    lo is None or f.tst > lo or (lo_inclusive and f.tst == lo))]
                 if fixes:
                     if not app_device:
-                        imports.covered_buckets(fixes, entry.fallback_buckets)
+                        recorder.app_buckets((f.tst for f in fixes), entry.fallback_hours)
                     fetched += len(fixes)
                     latest_recorder = (fixes[-1].tst if latest_recorder is None
                                        else max(latest_recorder, fixes[-1].tst))
@@ -467,6 +499,8 @@ def update(entry, now_ts):
     entry.latest_tst = latest
     entry.earliest_tst = earliest
     entry.latest_recorder_tst = latest_recorder
+    if settled_to is not None:
+        entry.fallback_through = max(settled_to, entry.fallback_through or settled_to)
     entry.computed_at = now_ts
     entry.checked_at = now_ts
     entry.body = None
@@ -589,10 +623,18 @@ def _recorder_has_newer(entry):
         log.warning("track_cache: last-fix probe failed for %s: %s", entry.spec.username, e)
         return True
     latest = entry.latest_tst if entry.latest_tst is not None else float("-inf")
+    settled_to = _settled_to(entry.spec, time.time())
     for row in rows:
-        if row.get("device") in entry.spec.devices:
+        device = row.get("device")
+        if device in entry.spec.devices:
             tst = row.get("tst")
             if tst is None or tst > latest:
+                return True
+            # A non-app device's fixes held back for an hour that has since
+            # settled.
+            if (settled_to is not None and not recorder.is_app_device(device)
+                    and entry.fallback_through is not None
+                    and tst >= entry.fallback_through and settled_to > entry.fallback_through):
                 return True
     return False
 

@@ -9,6 +9,7 @@ import track_cache
 import wrapped
 
 DAY = 86400
+HOUR = 3600
 APP = "whib-iphone"
 PHONE_LAT, APP_LAT = 10.0, 20.0
 
@@ -42,6 +43,10 @@ def history(monkeypatch, tmp_path):
     return store
 
 
+def hours(day_start, *offsets):
+    return {day_start // HOUR + o for o in offsets}
+
+
 def lats(entry):
     return sorted({round(gy * track_cache.track.HEATMAP_CELL_DEG) for _, gy in entry.cells})
 
@@ -61,7 +66,7 @@ def test_app_device_sorts_first():
     assert recorder.app_devices_first(["ipad", "Whib-phone", "phone"]) == ["Whib-phone", "ipad", "phone"]
 
 
-def test_app_device_wins_its_days_and_fallback_keeps_the_rest(history):
+def test_app_device_wins_its_hours_and_fallback_keeps_the_rest(history):
     d0 = (int(time.time()) // DAY - 5) * DAY
     history["phone"] += points(day_fixes(d0, PHONE_LAT) + day_fixes(d0 + DAY, PHONE_LAT))
     history[APP] += points(day_fixes(d0 + DAY, APP_LAT))
@@ -69,27 +74,106 @@ def test_app_device_wins_its_days_and_fallback_keeps_the_rest(history):
     entry = settled_heatmap()
     assert sum(entry.cells.values()) == 10
     assert lats(entry) == [PHONE_LAT, APP_LAT]
-    assert entry.fallback_buckets == {d0 // DAY}
+    assert entry.fallback_hours == hours(d0, 1, 2, 3, 4, 5)
 
 
-def test_open_entry_rebuilds_when_app_covers_a_folded_day(history):
+def test_fallback_fills_the_hours_of_a_day_the_app_stopped(history):
+    # The app records the first two hours, then is killed; OwnTracks keeps
+    # going and its later hours stay on the map.
+    d0 = (int(time.time()) // DAY - 5) * DAY
+    history["phone"] += points(day_fixes(d0, PHONE_LAT))
+    history[APP] += points(day_fixes(d0, APP_LAT, count=2))
+
+    entry = settled_heatmap()
+    assert sum(entry.cells.values()) == 5
+    assert lats(entry) == [PHONE_LAT, APP_LAT]
+    assert entry.fallback_hours == hours(d0, 3, 4, 5)
+
+
+def test_open_entry_rebuilds_when_app_covers_a_folded_hour(history):
     d0 = (int(time.time()) // DAY - 5) * DAY
     history["phone"] += points(day_fixes(d0, PHONE_LAT))
     entry = settled_heatmap()
     assert sum(entry.cells.values()) == 5
-    assert entry.fallback_buckets == {d0 // DAY}
+    assert entry.fallback_hours == hours(d0, 1, 2, 3, 4, 5)
 
-    # A late upload from the app for that same day: the phone's fixes there
-    # are already counted, so the entry has to start over.
+    # A late upload from the app for hours already folded from the phone:
+    # those fixes are counted, so the entry has to start over.
     history[APP] += points(day_fixes(d0, APP_LAT, count=3))
     history[APP].append(points([fix(d0 + DAY + 60, APP_LAT, 0.0)])[0])
     value = settled_heatmap()
-    assert lats(value) == [APP_LAT]
-    assert sum(value.cells.values()) == 4
-    assert value.fallback_buckets == set()
+    assert lats(value) == [PHONE_LAT, APP_LAT]
+    assert sum(value.cells.values()) == 6
+    assert value.fallback_hours == hours(d0, 4, 5)
 
 
-def test_wrapped_drops_fallback_points_on_app_days(history, monkeypatch):
+def test_fallback_waits_for_the_hour_to_settle(history):
+    # OwnTracks uploads at the top of the hour, the app a few minutes later.
+    # Deciding the phone's fix right away would race the app and force a
+    # rebuild; it is held until the hour is APP_SETTLE_S past its end.
+    h0 = (int(time.time()) // HOUR - 10) * HOUR
+    history[APP] += points([fix(h0 - 600, APP_LAT, 0.0)])
+    history["phone"] += points([fix(h0 + 20, PHONE_LAT, 0.0)])
+    spec = track_cache.Spec("heatmap", "alice", ["phone", APP])
+    entry = track_cache.Entry(spec)
+
+    track_cache.update(entry, h0 + 60)
+    assert lats(entry) == [APP_LAT]
+    assert entry.fallback_through == h0 - HOUR
+
+    history[APP].append(points([fix(h0 + 200, APP_LAT, 0.0)])[0])
+    track_cache.update(entry, h0 + 300)
+    track_cache.update(entry, h0 + HOUR + track_cache.APP_SETTLE_S)
+    assert lats(entry) == [APP_LAT]
+    assert sum(entry.cells.values()) == 2
+    assert entry.fallback_hours == set()
+    assert entry.fallback_through == h0 + HOUR
+
+
+def test_fallback_hour_without_app_folds_once_settled(history):
+    h0 = (int(time.time()) // HOUR - 10) * HOUR
+    history[APP] += points([fix(h0 - 600, APP_LAT, 0.0)])
+    history["phone"] += points([fix(h0 + 20, PHONE_LAT, 0.0), fix(h0 + 900, PHONE_LAT, 0.0)])
+    spec = track_cache.Spec("heatmap", "alice", ["phone", APP])
+    entry = track_cache.Entry(spec)
+
+    track_cache.update(entry, h0 + 1000)
+    assert lats(entry) == [APP_LAT]
+    track_cache.update(entry, h0 + HOUR + track_cache.APP_SETTLE_S)
+    assert lats(entry) == [PHONE_LAT, APP_LAT]
+    assert sum(entry.cells.values()) == 3
+    assert entry.fallback_hours == {h0 // HOUR}
+
+
+def test_probe_reports_a_settled_fallback_hour(history, monkeypatch):
+    # Nothing newer than latest_tst has arrived, but the phone's held fix
+    # can now be decided, so the freshness probe must not skip the update.
+    now = int(time.time())
+    h0 = (now // HOUR - 1) * HOUR
+    history["phone"] += points([fix(h0 - 300, PHONE_LAT, 0.0)])
+    history[APP] += points([fix(h0 - 100, APP_LAT, 0.0)])
+    spec = track_cache.Spec("heatmap", "alice", ["phone", APP])
+    entry = track_cache.Entry(spec)
+    track_cache.update(entry, h0 - 50)
+    assert lats(entry) == [APP_LAT]
+    monkeypatch.setattr(track_cache.time, "time", lambda: h0 - 50)
+    assert not track_cache._recorder_has_newer(entry)
+    monkeypatch.setattr(track_cache.time, "time", lambda: h0 + HOUR + track_cache.APP_SETTLE_S)
+    assert track_cache._recorder_has_newer(entry)
+
+
+def test_closed_range_decides_fallback_immediately(history):
+    h0 = (int(time.time()) // HOUR - 3) * HOUR
+    history["phone"] += points([fix(h0 + 20, PHONE_LAT, 0.0)])
+    history[APP] += points([fix(h0 - 600, APP_LAT, 0.0)])
+    spec = track_cache.Spec("heatmap", "alice", ["phone", APP], h0 - HOUR, h0 + HOUR)
+    entry = track_cache.Entry(spec)
+    track_cache.update(entry, h0 + 60)
+    assert lats(entry) == [PHONE_LAT, APP_LAT]
+    assert entry.fallback_through is None
+
+
+def test_wrapped_drops_fallback_points_in_app_hours(history, monkeypatch):
     year = 2026
     d0 = int(datetime(year, 6, 1, tzinfo=timezone.utc).timestamp())
     history["phone"] += points(day_fixes(d0, PHONE_LAT) + day_fixes(d0 + DAY, PHONE_LAT))
@@ -104,3 +188,19 @@ def test_wrapped_drops_fallback_points_on_app_days(history, monkeypatch):
     wrapped.compute_personal("alice", ["phone", APP], [], "", year)
     assert seen["phone"] == [PHONE_LAT] * 5
     assert seen[APP] == [APP_LAT] * 5
+
+
+def test_wrapped_keeps_fallback_hours_the_app_missed(history, monkeypatch):
+    year = 2026
+    d0 = int(datetime(year, 6, 1, tzinfo=timezone.utc).timestamp())
+    history["phone"] += points(day_fixes(d0, PHONE_LAT))
+    history[APP] += points(day_fixes(d0, APP_LAT, count=2))
+    seen = {}
+
+    def summarize(streams, *a, **k):
+        seen.update({s.name: [p.fix.tst for p in s.pts] for s in streams})
+        return {"coverage": {}}, []
+
+    monkeypatch.setattr(wrapped, "summarize", summarize)
+    wrapped.compute_personal("alice", ["phone", APP], [], "", year)
+    assert seen["phone"] == [d0 + 3 * HOUR, d0 + 4 * HOUR, d0 + 5 * HOUR]

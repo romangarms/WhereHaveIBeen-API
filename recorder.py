@@ -20,11 +20,12 @@ RECORDER_TIMEOUT = Config.RECORDER_TIMEOUT
 # route (local testing against production); unset on the docker network.
 RECORDER_AUTH = Config.RECORDER_AUTH
 
-# Devices the WhereHaveIBeen iOS app uploads as. On any UTC day one of them
-# has a fix, the account's other devices are dropped for that day, so a phone
-# running both the app and OwnTracks counts once while OwnTracks stays a
-# fallback for days the app missed.
+# Devices the WhereHaveIBeen iOS app uploads as. In any UTC hour one of them
+# has a fix, the account's other devices are dropped for that hour, so a phone
+# running both the app and OwnTracks counts once while OwnTracks fills the
+# hours the app missed (it was killed, or slept in significant-change mode).
 APP_DEVICE_PREFIX = "whib-"
+APP_BUCKET_S = 3600
 
 _REC_MONTH = re.compile(r'(\d{4})-(\d{2})\.rec$')
 _TIME_FMT = "%Y-%m-%dT%H:%M:%S"
@@ -40,8 +41,22 @@ def is_app_device(device):
     return device.lower().startswith(APP_DEVICE_PREFIX)
 
 
+def app_bucket(tst):
+    """The unit an app device wins over the account's other devices."""
+    return int(tst // APP_BUCKET_S)
+
+
+def app_buckets(fixes_tst, into=None):
+    """Add the app buckets the timestamps fall in. Mutates and returns into."""
+    if into is None:
+        into = set()
+    for t in fixes_tst:
+        into.add(app_bucket(t))
+    return into
+
+
 def app_devices_first(devices):
-    """Callers rely on this order: every app-device day is known before any
+    """Callers rely on this order: every app-device hour is known before any
     other device's fixes are folded in."""
     return sorted(devices, key=lambda d: not is_app_device(d))
 
