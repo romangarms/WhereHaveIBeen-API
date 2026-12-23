@@ -19,11 +19,13 @@ import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import NamedTuple, Optional
 
 import numpy as np
 import shapely
 from pyproj import Geod, Transformer
+from pyproj.enums import TransformDirection
 from shapely.geometry import LineString, MultiPolygon, Polygon, box
 from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
@@ -472,10 +474,13 @@ def segments_distance_km(segments):
 # ---------------------------------------------------------------------------
 def build_transformers(centroid_lon, centroid_lat):
     """Local Azimuthal Equidistant centred on the data, so metre buffers are accurate."""
-    aeqd = f"+proj=aeqd +lat_0={centroid_lat} +lon_0={centroid_lon} +datum=WGS84 +units=m +no_defs"
-    to_metric = Transformer.from_crs("EPSG:4326", aeqd, always_xy=True).transform
-    to_wgs84 = Transformer.from_crs(aeqd, "EPSG:4326", always_xy=True).transform
-    return to_metric, to_wgs84
+    # Transformer.from_crs searches the PROJ database on every call (~9 ms, and
+    # a long history needs over a thousand); a literal pipeline skips that.
+    transformer = Transformer.from_pipeline(
+        "+proj=pipeline +step +proj=unitconvert +xy_in=deg +xy_out=rad "
+        f"+step +proj=aeqd +lat_0={centroid_lat} +lon_0={centroid_lon} +ellps=WGS84 +units=m")
+    return transformer.transform, partial(transformer.transform,
+                                          direction=TransformDirection.INVERSE)
 
 
 def union_batched(polys, batch=1000):
@@ -493,7 +498,7 @@ def _polygon_parts(geom):
         return []
     if isinstance(geom, Polygon):
         return [geom]
-    return [g for g in getattr(geom, "geoms", []) if isinstance(g, Polygon) and not g.is_empty]
+    return [p for g in getattr(geom, "geoms", []) for p in _polygon_parts(g)]
 
 
 def _as_multipolygon(geom):
@@ -543,7 +548,11 @@ DENSIFY_KM = 200.0
 # chunk is buffered in short pieces (same projection, one shared vertex) that
 # the dissolve joins back together; the union of the pieces is the buffer of
 # the whole line.
-BUFFER_PIECE_VERTICES = 250
+BUFFER_PIECE_VERTICES = 50
+# Only vertices are unprojected, so an edge that is straight in metres drifts
+# off its true path in lon/lat: tens of metres at 50 km, but kilometres on an
+# undivided flight leg, enough for the two sides of a bend to cross.
+MAX_EDGE_M = 50_000.0
 
 
 def available_cpus():
@@ -594,11 +603,15 @@ def _shift_lons(geom, offset, only_negative=False):
 
 def _split_antimeridian(poly):
     """A corridor whose longitudes wrap from 179 to -179 comes back from the
-    projection spanning the whole map; cut it at the antimeridian instead."""
+    projection spanning the whole map; cut it at the antimeridian instead.
+
+    Any self-intersection left by the projection is repaired, since it would
+    make the dissolve raise; validity means nothing until the longitudes are
+    unwrapped, so that happens here."""
     minx, _, maxx, _ = poly.bounds
     if maxx - minx <= 180:
-        return [poly]
-    unwrapped = _shift_lons(poly, 360, only_negative=True)
+        return _polygon_parts(shapely.make_valid(poly))
+    unwrapped = shapely.make_valid(_shift_lons(poly, 360, only_negative=True))
     west = unwrapped.intersection(box(0, -90, 180, 90))
     east = _shift_lons(unwrapped.intersection(box(180, -90, 360, 90)), -360)
     return _polygon_parts(west) + _polygon_parts(east)
@@ -608,7 +621,7 @@ def _buffer_piece(coords_m, buffer_m, out_simplify_m):
     poly = LineString(coords_m).buffer(buffer_m, quad_segs=2)
     if out_simplify_m > 0:
         poly = poly.simplify(out_simplify_m)
-    return poly
+    return shapely.segmentize(poly, MAX_EDGE_M)
 
 
 def buffer_polylines(lines, buffer_m, simplify_m, out_simplify_m):

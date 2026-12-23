@@ -13,6 +13,7 @@ COPY models.py .
 COPY auth.py .
 COPY aggregate.py .
 COPY recorder.py .
+COPY point_cache.py .
 COPY track.py .
 COPY track_cache.py .
 COPY imports.py .

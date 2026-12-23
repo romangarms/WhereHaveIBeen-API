@@ -40,6 +40,7 @@ import shapely
 from shapely.geometry import mapping
 
 import imports
+import point_cache
 import recorder
 import track
 from config import Config
@@ -52,7 +53,6 @@ MAX_ENTRIES_PER_USER = Config.TRACK_MAX_ENTRIES_PER_USER
 INLINE_WINDOW_DAYS = Config.TRACK_INLINE_WINDOW_DAYS
 MIN_REFRESH_SECONDS = Config.TRACK_MIN_REFRESH_SECONDS
 
-FETCH_WINDOW_DAYS = 30
 # Imported points are far sparser than the recorder's, so wider slices keep
 # each batch large enough to buffer in parallel.
 IMPORT_WINDOW_DAYS = 180
@@ -75,7 +75,7 @@ COORD_DECIMALS = 6
 
 FLIGHT_PARAMS = track.DEFAULT_FLIGHT_PARAMS
 PARAMS_FINGERPRINT = "|".join(str(x) for x in [
-    "track-v5", SIMPLIFY_M, OUT_SIMPLIFY_M, track.HEATMAP_CELL_DEG, track.CHUNK_KM, track.DENSIFY_KM,
+    "track-v6", SIMPLIFY_M, OUT_SIMPLIFY_M, track.HEATMAP_CELL_DEG, track.CHUNK_KM, track.DENSIFY_KM,
     FLIGHT_PARAMS.entry_kmh, FLIGHT_PARAMS.entry_alt_m, FLIGHT_PARAMS.entry_jump_km,
     FLIGHT_PARAMS.exit_kmh, FLIGHT_PARAMS.lookback_s, FLIGHT_PARAMS.stale_s,
     FLIGHT_PARAMS.acc_max_m, FLIGHT_PARAMS.min_dist_m,
@@ -360,6 +360,23 @@ def _apply(entry, inc):
     return changed
 
 
+def _month_windows(start, end):
+    """[start, end) split at UTC month boundaries."""
+    while start < end:
+        stop = min(end, (start.replace(day=1) + timedelta(days=32)).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0))
+        yield start, stop
+        start = stop
+
+
+def _newest_by_device(user):
+    try:
+        return {r.get("device"): r.get("tst") for r in recorder.last_fixes(user)}
+    except recorder.RecorderError as e:
+        log.warning("track_cache: last-fix lookup failed for %s: %s", user, e)
+        return {}
+
+
 def _import_windows(fixes, lower, upper):
     """[start, end) tst windows of IMPORT_WINDOW_DAYS spanning the fixes in
     range, so an import folds in and reports progress in slices like the
@@ -392,12 +409,14 @@ def update(entry, now_ts):
     pending = []
     device_latest = dict(entry.device_latest)
     fetched = 0
-    changed = False
+
+    # Drawn in one go at the end: dissolving once is much cheaper than growing
+    # the geometry window by window, and buffering keeps every core busy.
+    drawn = track.Increment()
 
     def fold(name, fixes):
-        nonlocal changed
         if spec.kind == "track":
-            changed |= _apply(entry, entry.trackers[name].feed(fixes))
+            drawn.extend(entry.trackers[name].feed(fixes))
         else:
             track.add_heat_cells(fixes, entry.cells, FLIGHT_PARAMS.acc_max_m)
 
@@ -408,11 +427,12 @@ def update(entry, now_ts):
 
     # Each device is read from the first undecided hour, or from its own newest
     # fix when it lags behind: a backlog it uploads later starts there.
-    spans = {}
+    spans, recorded = {}, {}
     for device in spec.devices:
         months = recorder.list_rec_months(user, device)
         if not months:
             continue
+        recorded[device] = set(months)
         start = recorder.month_start(*months[0])
         seen = entry.device_latest.get(device)
         if seen is not None and next_hour is not None:
@@ -427,9 +447,22 @@ def update(entry, now_ts):
         start = (start - FETCH_MARGIN).replace(hour=0, minute=0, second=0, microsecond=0)
         spans[device] = (start, end + FETCH_MARGIN)
     plan = []
+    # Only a first build may use stored months: an incremental one is looking
+    # for exactly the late fixes they could be missing.
+    newest = _newest_by_device(user) if spans and entry.computed_at is None else {}
+
+    def fetch(device, s, e):
+        month = recorder.month_start(s.year, s.month)
+        month_end = next(_month_windows(month, month + timedelta(days=32)))[1]
+        if (newest.get(device) is not None and (s.year, s.month) in recorded[device]
+                and point_cache.cacheable(month_end, _dt(now_ts))):
+            return point_cache.month_fixes(_user_dir(spec.username), user, device, month,
+                                           month_end, newest[device], CLOSED_TTL_SECONDS)
+        return track.fixes_from_points(recorder.fetch_points(user, device, s, e))
+
     if spans:
-        for ws, we in recorder.windows(min(s for s, _ in spans.values()),
-                                       max(e for _, e in spans.values()), FETCH_WINDOW_DAYS):
+        for ws, we in _month_windows(min(s for s, _ in spans.values()),
+                                     max(e for _, e in spans.values())):
             jobs = [(d, max(ws, s), min(we, e)) for d, (s, e) in spans.items() if s < we and e > ws]
             if jobs:
                 plan.append((ws.timestamp(), we.timestamp(), jobs))
@@ -441,12 +474,12 @@ def update(entry, now_ts):
                                 + sum(len(w) for w in import_windows.values()) + 1)}
     try:
         with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
-            submitted = [(ws, we, [(d, pool.submit(recorder.fetch_points, user, d, s, e))
+            submitted = [(ws, we, [(d, pool.submit(fetch, d, s, e))
                                    for d, s, e in jobs]) for ws, we, jobs in plan]
             for ws, we, jobs in submitted:
                 by_device = {}
                 for device, future in jobs:
-                    fixes = track.fixes_from_points(future.result())
+                    fixes = future.result()
                     # Fixes outside the range (the fetch margin) still prove
                     # the recorder was running that day.
                     imports.covered_buckets(fixes, covered)
@@ -499,7 +532,8 @@ def update(entry, now_ts):
         if spec.kind == "track":
             if not spec.open_ended:
                 for tracker in entry.trackers.values():
-                    changed |= _apply(entry, tracker.flush())
+                    drawn.extend(tracker.flush())
+            changed = _apply(entry, drawn)
             if changed or entry.computed_at is None:
                 entry.driving_area = track.geometry_area_km2(entry.driving)
                 entry.flights_area = track.geometry_area_km2(entry.flights_buffer)
@@ -674,6 +708,7 @@ def _run_background(entry, lock):
         except StaleEntry:
             log.info("track_cache: rebuilding %s/%s after a late upload",
                      entry.spec.username, key)
+            point_cache.clear(_user_dir(entry.spec.username))
             entry = Entry(entry.spec)
             _computing[key] = entry
             update(entry, time.time())
@@ -702,6 +737,7 @@ def get_or_compute(spec, refresh=False):
         now = time.time()
         if refresh:
             delete_entry(spec)
+            point_cache.clear(_user_dir(spec.username))
         entry = load_entry(spec)
         if entry is not None and not spec.open_ended and now - entry.computed_at >= CLOSED_TTL_SECONDS:
             delete_entry(spec)
@@ -732,6 +768,7 @@ def get_or_compute(spec, refresh=False):
                 log.info("track_cache: rebuilding %s/%s after a late upload",
                          spec.username, spec.key)
                 delete_entry(spec)
+                point_cache.clear(_user_dir(spec.username))
                 entry = None
 
         err = _errors.pop(spec.key, None)

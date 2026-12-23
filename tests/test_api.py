@@ -7,6 +7,7 @@ from synthetic import journey, points
 
 import aggregate
 import imports
+import point_cache
 import recorder
 import track_cache
 
@@ -53,6 +54,7 @@ def fake_recorder(monkeypatch):
     monkeypatch.setattr(track_cache, "MIN_REFRESH_SECONDS", 0)
     # The history moves with the clock, so an entry from another test is stale.
     track_cache.clear_user("alice")
+    point_cache.clear(track_cache._user_dir("alice"))
     return {"base": base, "marks": marks, "fixes": shifted, "pts": pts, "calls": calls}
 
 

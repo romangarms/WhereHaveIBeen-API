@@ -80,3 +80,12 @@ def test_piecewise_buffer_matches_whole_line_buffer():
     whole = track.shapely_transform(
         to_wgs84, track.shapely_transform(to_metric, track.LineString(line)).buffer(100, quad_segs=2))
     assert pieced.symmetric_difference(whole).area / whole.area < 1e-3
+
+
+def test_bent_narrow_flight_corridor_dissolves():
+    line = [(-145, 29), (-133, 50), (-143, 34)]
+    polys = track.buffer_polylines([line], 100, 15, 30)
+    assert all(p.is_valid for p in polys)
+    geom = track.merge_geometry(None, polys)
+    length_km = track.segments_distance_km([line])
+    assert abs(track.geometry_area_km2(geom) - length_km * 0.2) / (length_km * 0.2) < 0.05
