@@ -51,6 +51,8 @@ def fake_recorder(monkeypatch):
     monkeypatch.setattr(recorder, "fetch_points", counted_fetch)
     monkeypatch.setattr(recorder, "last_fixes", last_fixes)
     monkeypatch.setattr(track_cache, "MIN_REFRESH_SECONDS", 0)
+    # The history moves with the clock, so an entry from another test is stale.
+    track_cache.clear_user("alice")
     return {"base": base, "marks": marks, "fixes": shifted, "pts": pts, "calls": calls}
 
 
@@ -89,7 +91,6 @@ def test_devices_empty_when_recorder_has_none(client, monkeypatch):
     ("from=2024-01-01T00:00:00", "Invalid from/to"),
     ("from=yesterday", "Invalid from/to"),
     ("from=2024-02-01T00:00:00Z&to=2024-01-01T00:00:00Z", "from must not be after to"),
-    ("device=watch", "Unknown device"),
     ("buffer_m=big", "buffer_m must be an integer"),
 ])
 def test_bad_parameters_400(client, fake_recorder, query, message):
@@ -101,6 +102,14 @@ def test_bad_parameters_400(client, fake_recorder, query, message):
 def test_no_user_query_parameter_is_honoured(client, fake_recorder):
     r = client.get("/api/me/devices?user=someone-else", headers=basic("alice"))
     assert r.get_json()["username"] == "alice"
+
+
+def test_device_parameter_is_ignored(client, fake_recorder):
+    base = fake_recorder["base"]
+    q = f"from={iso(base - DAY)}&to={iso(base + 2 * DAY)}"
+    every = client.get(f"/api/me/track?{q}", headers=basic("alice")).get_json()
+    one = client.get(f"/api/me/track?{q}&device=ipad", headers=basic("alice")).get_json()
+    assert one == every
 
 
 def test_closed_range_track_inline(client, fake_recorder):
@@ -130,12 +139,12 @@ def test_closed_range_track_inline(client, fake_recorder):
 
 
 def test_open_ended_all_time_polls_then_serves(client, fake_recorder):
-    r = client.get("/api/me/track?device=phone", headers=basic("alice"))
+    r = client.get("/api/me/track", headers=basic("alice"))
     assert r.status_code == 202
     assert r.get_json() == {"status": "computing"}
     assert int(r.headers["Retry-After"]) > 0
     for _ in range(100):
-        r = client.get("/api/me/track?device=phone", headers=basic("alice"))
+        r = client.get("/api/me/track", headers=basic("alice"))
         if r.status_code == 200:
             break
         time.sleep(0.1)
@@ -147,7 +156,7 @@ def test_open_ended_all_time_polls_then_serves(client, fake_recorder):
     assert len(body["flights"]["features"]) == 1
 
     # Warm entry: a second request refreshes incrementally and stays consistent.
-    r = client.get("/api/me/track?device=phone", headers=basic("alice"))
+    r = client.get("/api/me/track", headers=basic("alice"))
     assert r.status_code == 200
     assert r.get_json()["stats"] == body["stats"]
 
@@ -200,7 +209,7 @@ def test_aggregate_gains_area_km2(monkeypatch):
     assert set(feature["properties"]) == {"max_vel", "max_alt", "distance_km", "area_km2"}
     assert feature["properties"]["area_km2"] > 0
     assert feature["properties"]["max_vel"] == 850
-    assert "stats-v4" in aggregate.PARAMS_FINGERPRINT
+    assert "stats-v5" in aggregate.PARAMS_FINGERPRINT
 
 
 def test_aggregate_includes_imports_where_recorder_has_none(monkeypatch):
@@ -228,7 +237,7 @@ def test_aggregate_includes_imports_where_recorder_has_none(monkeypatch):
 
 def _warm_all_time(client):
     for _ in range(100):
-        r = client.get("/api/me/track?device=phone", headers=basic("alice"))
+        r = client.get("/api/me/track", headers=basic("alice"))
         if r.status_code == 200:
             return r
         time.sleep(0.1)
@@ -239,7 +248,7 @@ def test_warm_request_probes_last_fix_instead_of_refetching(client, fake_recorde
     _warm_all_time(client)
     calls = fake_recorder["calls"]
     fetched, probed = calls["fetch"], calls["last"]
-    r = client.get("/api/me/track?device=phone", headers=basic("alice"))
+    r = client.get("/api/me/track", headers=basic("alice"))
     assert r.status_code == 200
     assert calls["fetch"] == fetched
     assert calls["last"] == probed + 1
@@ -249,7 +258,7 @@ def test_min_refresh_window_skips_the_probe(client, fake_recorder, monkeypatch):
     _warm_all_time(client)
     monkeypatch.setattr(track_cache, "MIN_REFRESH_SECONDS", 60)
     probed = fake_recorder["calls"]["last"]
-    client.get("/api/me/track?device=phone", headers=basic("alice"))
+    client.get("/api/me/track", headers=basic("alice"))
     assert fake_recorder["calls"]["last"] == probed
 
 
@@ -258,26 +267,26 @@ def test_etag_304_and_invalidation(client, fake_recorder, monkeypatch):
     etag = r.headers["ETag"]
     assert r.headers["Cache-Control"] == "private, no-cache"
 
-    r2 = client.get("/api/me/track?device=phone", headers={**basic("alice"), "If-None-Match": etag})
+    r2 = client.get("/api/me/track", headers={**basic("alice"), "If-None-Match": etag})
     assert r2.status_code == 304 and r2.headers["ETag"] == etag and r2.data == b""
 
     # refresh=1 recreates the entry: always a body, and a new tag afterwards.
-    r3 = client.get("/api/me/track?device=phone&refresh=1",
+    r3 = client.get("/api/me/track?refresh=1",
                     headers={**basic("alice"), "If-None-Match": etag})
     while r3.status_code == 202:
         time.sleep(0.1)
-        r3 = client.get("/api/me/track?device=phone", headers={**basic("alice"), "If-None-Match": etag})
+        r3 = client.get("/api/me/track", headers={**basic("alice"), "If-None-Match": etag})
     assert r3.status_code == 200 and r3.headers["ETag"] != etag
     etag = r3.headers["ETag"]
 
-    # A newer fix on the device: the probe sees it, the entry extends, the tag changes.
+    # A newer fix in a later hour: the probe sees it, the entry extends, the tag changes.
     pts = fake_recorder["pts"]
     last = pts[-1]
-    pts.append({**last, "tst": last["tst"] + 600, "lat": last["lat"] + 0.01})
-    r4 = client.get("/api/me/track?device=phone", headers={**basic("alice"), "If-None-Match": etag})
+    pts.append({**last, "tst": last["tst"] + 7200, "lat": last["lat"] + 0.01})
+    r4 = client.get("/api/me/track", headers={**basic("alice"), "If-None-Match": etag})
     assert r4.status_code == 200
     assert r4.headers["ETag"] != etag
-    assert r4.get_json()["latest_tst"] == last["tst"] + 600
+    assert r4.get_json()["latest_tst"] == last["tst"] + 7200
 
 
 def test_aggregate_etag(client, fake_recorder, monkeypatch):
@@ -312,14 +321,14 @@ def test_update_reports_progress_per_window(fake_recorder, monkeypatch):
 
 def test_202_body_carries_progress_when_available(client, fake_recorder):
     # buffer_m=1234 makes a key no earlier test has warmed.
-    r = client.get("/api/me/track?device=phone&buffer_m=1234", headers=basic("alice"))
+    r = client.get("/api/me/track?buffer_m=1234", headers=basic("alice"))
     assert r.status_code == 202
     body = r.get_json()
     assert body["status"] == "computing"
     if "progress" in body:
         assert set(body["progress"]) == {"stage", "done", "total"}
     for _ in range(100):
-        if client.get("/api/me/track?device=phone&buffer_m=1234", headers=basic("alice")).status_code == 200:
+        if client.get("/api/me/track?buffer_m=1234", headers=basic("alice")).status_code == 200:
             break
         time.sleep(0.1)
 

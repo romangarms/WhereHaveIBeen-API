@@ -186,9 +186,13 @@ an inactive account returns `403`, bad parameters return `400` with
 | `PUT /api/me/imports/google-timeline` | Body is the raw Google Maps Timeline export (phone "Export Timeline data" JSON or Takeout `Records.json`, up to `IMPORT_MAX_BYTES`). Replaces any earlier import and drops the user's cached tracks. `400` for unreadable files, `413` when too large. |
 | `DELETE /api/me/imports/google-timeline` | Removes the import; `{"removed": true|false}`. |
 
-Imported history belongs to the account, not to a device, so it is part of
-every track and heatmap regardless of `device`. The recorder wins wherever it
-was running: on any UTC day that has a recorder fix, imported points are
+Devices are merged automatically and cannot be selected: in each UTC hour the
+device with the most accurate fixes is used and the others are ignored, so two
+apps on one phone count once and each fills the hours the other missed. Ties go
+to the iOS app (`whib-*`).
+
+Imported history is part of every track and heatmap. The recorder wins wherever
+it was running: on any UTC day that has a recorder fix, imported points are
 skipped. The track and heatmap responses report the outcome per source in
 `"imports": {"google-timeline": {"points": <used>, "skipped": <dropped>}}`.
 
@@ -198,7 +202,6 @@ skipped. The track and heatmap responses report the outcome per source in
 |-------|---------|-------|
 | `from` | full history | ISO 8601 with offset or `Z`, inclusive. |
 | `to` | now | ISO 8601. Omitting it keeps the entry open-ended and lets later requests extend it incrementally. |
-| `device` | all devices | Must be one of the user's devices, else `400`. |
 | `buffer_m` | `500` | Track only. Corridor radius in metres, clamped to `100..5000`. |
 | `refresh` | unset | `1` discards the cached entry and recomputes. |
 
@@ -244,7 +247,9 @@ about a month or less compute inline.
 
 Caching: one entry per (user, devices, buffer, range) under
 `TRACK_CACHE_DIR/<username>/`. Open-ended entries store enough pipeline state
-to be extended with only the points newer than `latest_tst`; closed entries
+to be extended with only the points from the first undecided hour on (an hour
+is decided 30 minutes after it ends; a later upload that changes a decided hour
+rebuilds the entry); closed entries
 are recomputed after `TRACK_CLOSED_TTL_SECONDS`. Each user keeps at most
 `TRACK_MAX_ENTRIES_PER_USER` entries (LRU, open-ended all-time entries evicted
 last).

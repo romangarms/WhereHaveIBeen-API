@@ -152,13 +152,6 @@ def _parse_me_args(user, kind):
         buffer_m = max(track_cache.MIN_BUFFER_M, min(track_cache.MAX_BUFFER_M, buffer_m))
 
     devices = _user_devices(user)
-    device = args.get('device')
-    if device:
-        if device not in devices:
-            raise _BadRequest("Unknown device")
-        devices = [device]
-    # Imported history belongs to the account, not to a device, so it is part
-    # of every query.
     sources = sorted(imports.list_imports(user.username))
     try:
         return track_cache.Spec(kind, user.username, devices, from_ts, to_ts, buffer_m,

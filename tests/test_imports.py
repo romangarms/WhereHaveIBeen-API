@@ -174,7 +174,7 @@ def test_payload_stats_ignore_imported_speeds():
     spec = track_cache.Spec("track", "carol", ["phone"], import_sources=["google-timeline"])
     entry = track_cache.Entry(spec)
     entry.computed_at = 1.0
-    entry.trackers["phone"].max_vel_driving = 120.0
+    entry.trackers["recorder"].max_vel_driving = 120.0
     entry.trackers["import:google-timeline"].max_vel_driving = 999.0
     entry.trackers["import:google-timeline"].max_vel_flying = 990.0
     entry.trackers["import:google-timeline"].driving_km = 50.0
@@ -293,10 +293,6 @@ def test_import_endpoints(client, fake_recorder):  # noqa: F811
     # Heatmap counts the imported fixes too.
     r = get_settled(client, "/api/me/heatmap", **old_range)
     assert r.status_code == 200 and len(r.json["cells"]) == 3
-
-    # Selecting one device keeps the import: it belongs to the account.
-    r = get_settled(client, "/api/me/track", device="ipad", **old_range)
-    assert r.status_code == 200 and r.json["imports"]["google-timeline"]["points"] == 3
 
     r = client.delete("/api/me/imports/google-timeline", headers=basic("alice"))
     assert r.status_code == 200 and r.json == {"removed": True}

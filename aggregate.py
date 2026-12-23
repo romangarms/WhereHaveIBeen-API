@@ -51,7 +51,7 @@ CACHE_PATH = Config.AGGREGATE_CACHE_PATH
 # A fingerprint of every config value that changes the OUTPUT geometry. If any
 # of these change, a persisted cache from an older config is treated as stale.
 PARAMS_FINGERPRINT = "|".join(str(x) for x in [
-    "stats-v4",  # bump when the output shape changes (e.g. added stats properties)
+    "stats-v5",  # bump when the output shape changes (e.g. added stats properties)
     FROM_DATE, WINDOW_DAYS, BUFFER_M, SIMPLIFY_M, OUT_SIMPLIFY_M,
     ACC_MAX_M, MIN_DIST_M, FLIGHT_SPEED_KMH, FLIGHT_JUMP_KM,
 ])
@@ -114,36 +114,35 @@ def compute_union():
         except Exception as e:
             log.warning("aggregate: list_devices failed for %s: %s", user, e)
             continue
-        app_covered = set()
-        for device in recorder.app_devices_first(devices):
-            app_device = recorder.is_app_device(device)
-            # Buffer each person's track separately -> fetch all their windows,
-            # build segments, and keep them grouped (we union everything at the
-            # end; per-segment buffering already preserves per-person ordering).
-            for f_dt, t_dt in _windows(FROM_DATE, now):
+        # Buffer each person's track separately -> merge their devices into one
+        # timeline per window, build segments, and keep them grouped (we union
+        # everything at the end; per-segment buffering already preserves
+        # per-person ordering).
+        for f_dt, t_dt in _windows(FROM_DATE, now):
+            by_device = {}
+            for device in devices:
                 try:
                     pts = recorder.fetch_points(user, device, f_dt, t_dt)
                 except Exception as e:
                     log.warning("aggregate: fetch failed %s/%s %s..%s: %s",
                                 user, device, f_dt, t_dt, e)
                     continue
-                days = {imports.bucket(p["tst"]) for p in pts if p.get("tst") is not None}
-                buckets |= days
-                if app_device:
-                    recorder.app_buckets((p["tst"] for p in pts if p.get("tst") is not None),
-                                         app_covered)
-                else:
-                    pts = [p for p in pts if p.get("tst") is None
-                           or recorder.app_bucket(p["tst"]) not in app_covered]
-                if not pts:
-                    continue
-                for p in pts:
-                    v, a = p.get("vel"), p.get("alt")
-                    if v is not None and v > max_vel:
-                        max_vel = v
-                    if a is not None and a > max_alt:
-                        max_alt = a
-                all_segments.extend(filter_to_segments(pts))
+                # The recorder includes the end, which the next window repeats.
+                by_device[device] = [p for p in pts if p.get("tst") is not None
+                                     and p["tst"] < t_dt.timestamp()]
+                buckets |= {imports.bucket(p["tst"]) for p in by_device[device]}
+            pts = recorder.merge_sources(
+                by_device, lambda p: p["tst"],
+                lambda p: p.get("acc") is None or p["acc"] <= ACC_MAX_M)
+            if not pts:
+                continue
+            for p in pts:
+                v, a = p.get("vel"), p.get("alt")
+                if v is not None and v > max_vel:
+                    max_vel = v
+                if a is not None and a > max_alt:
+                    max_alt = a
+            all_segments.extend(filter_to_segments(pts))
 
     # Imported history joins under the same recorder-wins rule as the per-user
     # track, so nothing is counted twice on a day the recorder covered.

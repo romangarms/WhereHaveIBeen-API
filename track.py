@@ -200,7 +200,7 @@ def group_segments(kept, kept_flying):
 
 
 # ---------------------------------------------------------------------------
-# Streaming per-device tracker
+# Streaming tracker
 # ---------------------------------------------------------------------------
 # Long driving runs are buffered in pieces so the pending state stays small.
 MAX_RUN_FIXES = 2000
@@ -223,7 +223,7 @@ class Increment:
 
 class DeviceTracker:
     """
-    Streams one device's fixes through detect_flights + group_segments while
+    Streams one timeline's fixes through detect_flights + group_segments while
     keeping only the state needed to continue.
 
     A later signal can retroactively mark earlier fixes as flying, but only the
@@ -308,11 +308,11 @@ class DeviceTracker:
     def flush(self):
         return self.feed([], final=True)
 
-    def preview(self):
-        """What flush() would add, without changing this tracker.
-        Returns (increment, settled tracker copy)."""
+    def preview(self, fixes=()):
+        """What feeding fixes and flushing would add, without changing this
+        tracker. Returns (increment, settled tracker copy)."""
         settled = copy.deepcopy(self)
-        return settled.flush(), settled
+        return settled.feed(fixes, final=True), settled
 
     def _tail_start(self, fixes, flying):
         n = len(fixes)

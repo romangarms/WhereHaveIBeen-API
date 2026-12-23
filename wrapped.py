@@ -43,7 +43,7 @@ from config import Config
 
 log = logging.getLogger("wrapped")
 
-WRAPPED_VERSION = "wrapped-v1"
+WRAPPED_VERSION = "wrapped-v2"
 TZ_NAME = Config.WRAPPED_TZ
 TTL_SECONDS = Config.WRAPPED_TTL_SECONDS
 MIN_GROUP = Config.WRAPPED_MIN_GROUP
@@ -255,10 +255,10 @@ def load_routes(data_dir=DATA_DIR):
 
 
 # ---------------------------------------------------------------------------
-# Per-device analysis
+# Per-timeline analysis
 # ---------------------------------------------------------------------------
 class Stream:
-    """One device's points with flight flags, thinned driving pairs and the
+    """One timeline's points with flight flags, thinned driving pairs and the
     polylines/flights the map pipeline would draw."""
 
     def __init__(self, name, pts):
@@ -944,18 +944,18 @@ def compute_personal(username, devices, sources, imports_fp, year, progress=None
         progress.update(stage="fetching", done=0, total=0)
     streams = []
     covered = set()
-    app_covered = set()
     history_before = False
-    for device in recorder.app_devices_first(devices):
+    by_device = {}
+    for device in devices:
         pts, cov, earlier = _fetch_device(user, device, start_ts, end_ts, progress)
         covered |= cov
         history_before |= earlier
-        if recorder.is_app_device(device):
-            recorder.app_buckets((p.fix.tst for p in pts), app_covered)
-        else:
-            pts = [p for p in pts if recorder.app_bucket(p.fix.tst) not in app_covered]
         if pts:
-            streams.append(Stream(device, pts))
+            by_device[device] = pts
+    if by_device:
+        streams.append(Stream(track_cache.RECORDER, recorder.merge_sources(
+            by_device, lambda p: p.fix.tst,
+            lambda p: p.fix.acc is None or p.fix.acc < FLIGHT_PARAMS.acc_max_m)))
     for source in sources:
         stored = imports.load_fixes(username, source)
         history_before |= any(f.tst < start_ts for f in stored)

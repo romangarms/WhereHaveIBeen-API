@@ -20,12 +20,12 @@ RECORDER_TIMEOUT = Config.RECORDER_TIMEOUT
 # route (local testing against production); unset on the docker network.
 RECORDER_AUTH = Config.RECORDER_AUTH
 
-# Devices the WhereHaveIBeen iOS app uploads as. In any UTC hour one of them
-# has a fix, the account's other devices are dropped for that hour, so a phone
-# running both the app and OwnTracks counts once while OwnTracks fills the
-# hours the app missed (it was killed, or slept in significant-change mode).
+# An account's devices are usually several apps on one phone (the WhereHaveIBeen
+# iOS app and OwnTracks), so only one of them is used at a time: in each UTC
+# hour, the one with the most accurate fixes. Any of them can go dark for hours,
+# so none is preferred outright; the iOS app only wins ties.
 APP_DEVICE_PREFIX = "whib-"
-APP_BUCKET_S = 3600
+SOURCE_BUCKET_S = 3600
 
 _REC_MONTH = re.compile(r'(\d{4})-(\d{2})\.rec$')
 _TIME_FMT = "%Y-%m-%dT%H:%M:%S"
@@ -41,24 +41,34 @@ def is_app_device(device):
     return device.lower().startswith(APP_DEVICE_PREFIX)
 
 
-def app_bucket(tst):
-    """The unit an app device wins over the account's other devices."""
-    return int(tst // APP_BUCKET_S)
+def source_bucket(tst):
+    return int(tst // SOURCE_BUCKET_S)
 
 
-def app_buckets(fixes_tst, into=None):
-    """Add the app buckets the timestamps fall in. Mutates and returns into."""
-    if into is None:
-        into = set()
-    for t in fixes_tst:
-        into.add(app_bucket(t))
-    return into
+def pick_sources(by_device, tst, accurate):
+    """
+    Choose one device per hour. by_device maps device -> items; tst(item) and
+    accurate(item) read an item. Returns {hour: (rank, items)} ascending by
+    hour, items being the winner's. Ranks of the same hour compare: a higher
+    one wins it.
+    """
+    best = {}
+    for device, items in by_device.items():
+        hours = {}
+        for item in items:
+            hours.setdefault(source_bucket(tst(item)), []).append(item)
+        for hour, group in hours.items():
+            count = len({tst(item) for item in group if accurate(item)})
+            rank = (count, is_app_device(device), device)
+            if hour not in best or rank > best[hour][0]:
+                best[hour] = (rank, group)
+    return dict(sorted(best.items()))
 
 
-def app_devices_first(devices):
-    """Callers rely on this order: every app-device hour is known before any
-    other device's fixes are folded in."""
-    return sorted(devices, key=lambda d: not is_app_device(d))
+def merge_sources(by_device, tst, accurate):
+    """The winning devices' items as one timeline, ascending by hour."""
+    return [item for _, group in pick_sources(by_device, tst, accurate).values()
+            for item in group]
 
 
 def get(path, **params):
