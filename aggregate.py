@@ -32,6 +32,7 @@ from shapely.geometry import mapping
 
 import imports
 import recorder
+import regions
 import track
 from config import Config
 
@@ -51,7 +52,7 @@ CACHE_PATH = Config.AGGREGATE_CACHE_PATH
 # A fingerprint of every config value that changes the OUTPUT geometry. If any
 # of these change, a persisted cache from an older config is treated as stale.
 PARAMS_FINGERPRINT = "|".join(str(x) for x in [
-    "stats-v5",  # bump when the output shape changes (e.g. added stats properties)
+    "stats-v6",  # bump when the output shape changes (e.g. added stats properties)
     FROM_DATE, WINDOW_DAYS, BUFFER_M, SIMPLIFY_M, OUT_SIMPLIFY_M,
     ACC_MAX_M, MIN_DIST_M, FLIGHT_SPEED_KMH, FLIGHT_JUMP_KM,
 ])
@@ -159,12 +160,16 @@ def compute_union():
     feature, area_km2 = _segments_to_feature(all_segments)
     # Attach aggregate stats. These are single scalars across the whole
     # population (max speed/altitude anyone reached, combined distance, covered
-    # area) — no per user breakdown, so nothing here can be traced to an individual.
+    # area, countries and US states reached) — no per user breakdown, so nothing here can be traced to an individual.
+    countries, us_states = regions.visited(
+        {regions.point_key(lon, lat) for seg in all_segments for lon, lat in seg})
     feature["properties"] = {
         "max_vel": round(float(max_vel), 1),
         "max_alt": round(float(max_alt), 1),
         "distance_km": round(track.segments_distance_km(all_segments), 1),
         "area_km2": round(area_km2, 1),
+        "countries": len(countries),
+        "us_states": len(us_states),
     }
     log.info("aggregate: done in %.1fs (%d segments)", time.time() - t0, len(all_segments))
     return feature

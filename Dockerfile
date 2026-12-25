@@ -19,6 +19,7 @@ COPY track_cache.py .
 COPY imports.py .
 COPY google_timeline.py .
 COPY places.py .
+COPY regions.py .
 COPY wrapped.py .
 COPY geodata/ geodata/
 

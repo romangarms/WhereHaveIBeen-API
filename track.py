@@ -30,6 +30,8 @@ from shapely.geometry import LineString, MultiPolygon, Polygon, box
 from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
 
+import regions
+
 EARTH_RADIUS_KM = 6371.0
 KM_PER_MI = 1.609344
 
@@ -210,17 +212,21 @@ MAX_RUN_FIXES = 2000
 
 @dataclass
 class Increment:
-    """Polylines produced by one feed() that still need buffering."""
+    """Polylines produced by one feed() that still need buffering, and the
+    spots it saw on the ground."""
     driving_lines: list
     flight_lines: list
+    ground_points: set
 
     def __init__(self):
         self.driving_lines = []
         self.flight_lines = []
+        self.ground_points = set()
 
     def extend(self, other):
         self.driving_lines.extend(other.driving_lines)
         self.flight_lines.extend(other.flight_lines)
+        self.ground_points |= other.ground_points
 
 
 class DeviceTracker:
@@ -348,6 +354,8 @@ class DeviceTracker:
 
             if f.acc is not None and f.acc >= p.acc_max_m:
                 continue
+            if not in_flight:
+                inc.ground_points.add(regions.point_key(f.lon, f.lat))
             last = self.last_kept
             gap = haversine_km(last.lat, last.lon, f.lat, f.lon) if last is not None else 0.0
             if last is not None and gap * 1000 <= p.min_dist_m:

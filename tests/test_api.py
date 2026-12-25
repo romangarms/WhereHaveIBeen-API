@@ -208,10 +208,11 @@ def test_aggregate_gains_area_km2(monkeypatch):
     monkeypatch.setattr(recorder, "fetch_points",
                         lambda u, d, f, t: pts if f.year == 2024 and f.month == 8 else [])
     feature = aggregate.compute_union()
-    assert set(feature["properties"]) == {"max_vel", "max_alt", "distance_km", "area_km2"}
+    assert set(feature["properties"]) == {"max_vel", "max_alt", "distance_km", "area_km2",
+                                          "countries", "us_states"}
     assert feature["properties"]["area_km2"] > 0
     assert feature["properties"]["max_vel"] == 850
-    assert "stats-v5" in aggregate.PARAMS_FINGERPRINT
+    assert "stats-v6" in aggregate.PARAMS_FINGERPRINT
 
 
 def test_aggregate_includes_imports_where_recorder_has_none(monkeypatch):

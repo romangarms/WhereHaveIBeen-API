@@ -222,14 +222,18 @@ skipped. The track and heatmap responses report the outcome per source in
   "flights_buffer": { "type": "Feature", "properties": {}, "geometry": null },
   "stats": {
     "driving": { "distance_km": 0.0, "area_km2": 0.0, "max_alt_m": 0.0, "max_vel_kmh": 0.0 },
-    "flying":  { "distance_km": 0.0, "area_km2": 0.0, "max_alt_m": 0.0, "max_vel_kmh": 0.0 }
+    "flying":  { "distance_km": 0.0, "area_km2": 0.0, "max_alt_m": 0.0, "max_vel_kmh": 0.0 },
+    "visited": { "countries": 0, "us_states": 0 }
   }
 }
 ```
 
 `range.from` is `null` when `from` was omitted; `latest_tst` and
 `earliest_tst` (oldest and newest fix in the range) are `null` with no points;
-the two geometries are `Polygon`, `MultiPolygon` or `null`.
+the two geometries are `Polygon`, `MultiPolygon` or `null`. `stats.visited`
+counts the countries and US states with an accurate fix on the ground; places
+only flown over don't count, territories count as their sovereign state, and DC
+is not a state.
 
 **Heatmap response** (`200`): `range`, `computed_at`, `latest_tst`,
 `earliest_tst` as above plus
@@ -275,8 +279,8 @@ Authorization: Basic <base64(username:password)>
 ```
 
 One dissolved GeoJSON Feature covering every user's roads, with population-level
-`properties`: `max_vel`, `max_alt`, `distance_km`, `area_km2`. Returns `503`
-with `Retry-After` while the cache warms.
+`properties`: `max_vel`, `max_alt`, `distance_km`, `area_km2`, `countries`,
+`us_states`. Returns `503` with `Retry-After` while the cache warms.
 
 ## Configuration
 
@@ -320,6 +324,7 @@ The `/auth/verify` endpoint validates HTTP Basic Auth credentials against the SQ
 | `recorder.py` | Read-only client for the OwnTracks Recorder HTTP API |
 | `track.py` | Shared geometry pipeline: flight detection, thinning, buffer, dissolve, heat grid |
 | `track_cache.py` | Per-user cache with incremental refresh behind `/api/me/track` and `/api/me/heatmap` |
+| `regions.py` | Offline lookup of the countries and US states points fall in |
 | `imports.py` | Storage for imported history and the recorder-wins overlap rule |
 | `google_timeline.py` | Google Maps Timeline export parser (phone export and Takeout `Records.json`) |
 | `aggregate.py` | Anonymised all-users road union behind `/api/aggregate-roads` |

@@ -42,6 +42,7 @@ from shapely.geometry import mapping
 import imports
 import point_cache
 import recorder
+import regions
 import track
 from config import Config
 
@@ -75,7 +76,7 @@ COORD_DECIMALS = 6
 
 FLIGHT_PARAMS = track.DEFAULT_FLIGHT_PARAMS
 PARAMS_FINGERPRINT = "|".join(str(x) for x in [
-    "track-v6", SIMPLIFY_M, OUT_SIMPLIFY_M, track.HEATMAP_CELL_DEG, track.CHUNK_KM, track.DENSIFY_KM,
+    "track-v7", SIMPLIFY_M, OUT_SIMPLIFY_M, track.HEATMAP_CELL_DEG, track.CHUNK_KM, track.DENSIFY_KM,
     FLIGHT_PARAMS.entry_kmh, FLIGHT_PARAMS.entry_alt_m, FLIGHT_PARAMS.entry_jump_km,
     FLIGHT_PARAMS.exit_kmh, FLIGHT_PARAMS.lookback_s, FLIGHT_PARAMS.stale_s,
     FLIGHT_PARAMS.acc_max_m, FLIGHT_PARAMS.min_dist_m,
@@ -157,6 +158,8 @@ class Entry:
         self.flights_buffer = None
         self.driving_area = 0.0
         self.flights_area = 0.0
+        self.countries = set()
+        self.us_states = set()
         self.cells = {}
 
     def to_disk(self):
@@ -176,6 +179,8 @@ class Entry:
                                if self.flights_buffer is not None else None),
             "driving_area": self.driving_area,
             "flights_area": self.flights_area,
+            "countries": self.countries,
+            "us_states": self.us_states,
             "cells": self.cells,
         }
 
@@ -200,6 +205,8 @@ class Entry:
                             if data["flights_buffer"] else None)
         e.driving_area = data["driving_area"]
         e.flights_area = data["flights_area"]
+        e.countries = data["countries"]
+        e.us_states = data["us_states"]
         e.cells = data["cells"]
         return e
 
@@ -534,6 +541,9 @@ def update(entry, now_ts):
                 for tracker in entry.trackers.values():
                     drawn.extend(tracker.flush())
             changed = _apply(entry, drawn)
+            countries, us_states = regions.visited(drawn.ground_points)
+            entry.countries |= countries
+            entry.us_states |= us_states
             if changed or entry.computed_at is None:
                 entry.driving_area = track.geometry_area_km2(entry.driving)
                 entry.flights_area = track.geometry_area_km2(entry.flights_buffer)
@@ -554,10 +564,10 @@ def update(entry, now_ts):
 
 def _settled(entry):
     """Trackers with the undecided hours and pending tail applied, plus the
-    geometry that adds."""
+    geometry, countries and states that adds."""
     if not entry.spec.open_ended:
         return entry.trackers, entry.driving, entry.driving_area, \
-            entry.flights_buffer, entry.flights_area
+            entry.flights_buffer, entry.flights_area, entry.countries, entry.us_states
     trackers = {}
     inc = track.Increment()
     for name, tracker in entry.trackers.items():
@@ -576,7 +586,9 @@ def _settled(entry):
                                        SIMPLIFY_M, OUT_SIMPLIFY_M)
         flights = track.merge_geometry(flights, polys)
         flights_area = track.geometry_area_km2(flights)
-    return trackers, driving, driving_area, flights, flights_area
+    countries, us_states = regions.visited(inc.ground_points)
+    return trackers, driving, driving_area, flights, flights_area, \
+        entry.countries | countries, entry.us_states | us_states
 
 
 def _feature(geom):
@@ -605,7 +617,8 @@ def payload(entry):
         base["cells"] = [[gx, gy, n] for (gx, gy), n in sorted(cells.items())]
         return base
 
-    trackers, driving, driving_area, flights_buf, flights_area = _settled(entry)
+    (trackers, driving, driving_area, flights_buf, flights_area,
+     countries, us_states) = _settled(entry)
     flights = []
     for t in trackers.values():
         for fl in t.flights:
@@ -639,6 +652,7 @@ def payload(entry):
                 "max_alt_m": round(max([t.max_alt_flying for t in measured] or [0.0]), 1),
                 "max_vel_kmh": round(max([t.max_vel_flying for t in measured] or [0.0]), 1),
             },
+            "visited": {"countries": len(countries), "us_states": len(us_states)},
         },
     })
     return base
