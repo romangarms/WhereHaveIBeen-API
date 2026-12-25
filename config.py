@@ -68,6 +68,15 @@ class Config:
     # Upload cap for one export file; the whole body is decoded in memory.
     IMPORT_MAX_BYTES = int(os.getenv('IMPORT_MAX_BYTES', 64 * 1024 * 1024))
 
+    # --- Google Photos layer (google_photos.py) ---
+    # How two consecutive photos are joined. They apply to photos only.
+    PHOTOS_ROUTE_NEAR_KM = float(os.getenv('PHOTOS_ROUTE_NEAR_KM', 20))
+    PHOTOS_ROUTE_NEAR_HOURS = float(os.getenv('PHOTOS_ROUTE_NEAR_HOURS', 96))
+    PHOTOS_ROUTE_MAX_KM = float(os.getenv('PHOTOS_ROUTE_MAX_KM', 60))
+    PHOTOS_ROUTE_MAX_HOURS = float(os.getenv('PHOTOS_ROUTE_MAX_HOURS', 24))
+    PHOTOS_FLIGHT_MIN_KM = float(os.getenv('PHOTOS_FLIGHT_MIN_KM', 800))
+    PHOTOS_FLIGHT_MIN_KMH = float(os.getenv('PHOTOS_FLIGHT_MIN_KMH', 200))
+
     # --- Year in review (/api/me/wrapped, /api/wrapped/group) ---
     # Day/month boundaries for every account.
     WRAPPED_TZ = os.getenv('WRAPPED_TZ', 'America/Los_Angeles')

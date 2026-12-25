@@ -18,6 +18,7 @@ COPY track.py .
 COPY track_cache.py .
 COPY imports.py .
 COPY google_timeline.py .
+COPY google_photos.py .
 COPY places.py .
 COPY regions.py .
 COPY wrapped.py .

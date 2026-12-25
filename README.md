@@ -184,6 +184,8 @@ an inactive account returns `403`, bad parameters return `400` with
 | `GET /api/me/heatmap` | Visit-frequency grid for a date range. |
 | `GET /api/me/imports` | Imported history on file: `{"imports": [{"source", "points", "first_tst", "last_tst", "imported_at", "counts", ...}]}`. |
 | `PUT /api/me/imports/google-timeline` | Body is the raw Google Maps Timeline export (phone "Export Timeline data" JSON or Takeout `Records.json`, up to `IMPORT_MAX_BYTES`). Replaces any earlier import and drops the user's cached tracks. `400` for unreadable files, `413` when too large. |
+| `PUT /api/me/imports/google-photos` | Body is the file saved by the site repo's `scripts/google-photos-export.js`. Stored separately from the Timeline import. On days without an OwnTracks or Timeline fix, photos add spots, routes and flights to the track and its stats. |
+| `DELETE /api/me/imports/google-photos` | Removes it; the track goes back to exactly what it was. |
 | `DELETE /api/me/imports/google-timeline` | Removes the import; `{"removed": true|false}`. |
 
 Devices are merged automatically and cannot be selected: in each UTC hour the
@@ -223,7 +225,7 @@ skipped. The track and heatmap responses report the outcome per source in
   "stats": {
     "driving": { "distance_km": 0.0, "area_km2": 0.0, "max_alt_m": 0.0, "max_vel_kmh": 0.0 },
     "flying":  { "distance_km": 0.0, "area_km2": 0.0, "max_alt_m": 0.0, "max_vel_kmh": 0.0 },
-    "visited": { "countries": 0, "us_states": 0 }
+    "visited": { "countries": 0, "us_states": 0, "country_names": [], "us_state_names": [], "territory_names": [] }
   }
 }
 ```
@@ -231,9 +233,10 @@ skipped. The track and heatmap responses report the outcome per source in
 `range.from` is `null` when `from` was omitted; `latest_tst` and
 `earliest_tst` (oldest and newest fix in the range) are `null` with no points;
 the two geometries are `Polygon`, `MultiPolygon` or `null`. `stats.visited`
-counts the countries and US states with an accurate fix on the ground; places
-only flown over don't count, territories count as their sovereign state, and DC
-is not a state.
+counts and names the countries and US states with ground track drawn in them
+or a Google Photos location on a day nothing else covers; places
+only flown over don't count, territories count as their sovereign state and are
+also named in `territory_names`, and DC is not a state.
 
 **Heatmap response** (`200`): `range`, `computed_at`, `latest_tst`,
 `earliest_tst` as above plus
@@ -298,6 +301,9 @@ All configuration is via environment variables:
 | `TRACK_INLINE_WINDOW_DAYS` | Longest fetch window computed inline (longer runs behind `202`) | `31` |
 | `TRACK_MIN_REFRESH_SECONDS` | Serve an open-ended entry without re-checking the recorder for this long | `15` |
 | `IMPORT_DIR` | Imported history per user (must be on a persistent volume) | `/data/imports` |
+| `PHOTOS_ROUTE_NEAR_KM` / `PHOTOS_ROUTE_NEAR_HOURS` | Photos this close are joined by a route | `20` / `96` |
+| `PHOTOS_ROUTE_MAX_KM` / `PHOTOS_ROUTE_MAX_HOURS` | Wider route cutoff with a shorter time limit | `60` / `24` |
+| `PHOTOS_FLIGHT_MIN_KM` / `PHOTOS_FLIGHT_MIN_KMH` | A gap this long, or this fast, is a flight | `800` / `200` |
 | `IMPORT_MAX_BYTES` | Largest export file accepted by `PUT /api/me/imports/*` | `67108864` (64 MB) |
 
 ## Security Features
@@ -324,7 +330,8 @@ The `/auth/verify` endpoint validates HTTP Basic Auth credentials against the SQ
 | `recorder.py` | Read-only client for the OwnTracks Recorder HTTP API |
 | `track.py` | Shared geometry pipeline: flight detection, thinning, buffer, dissolve, heat grid |
 | `track_cache.py` | Per-user cache with incremental refresh behind `/api/me/track` and `/api/me/heatmap` |
-| `regions.py` | Offline lookup of the countries and US states points fall in |
+| `regions.py` | Offline lookup of the countries, US states and territories points fall in |
+| `google_photos.py` | Google Photos locations: cleanup, and the routes and flights between photos |
 | `imports.py` | Storage for imported history and the recorder-wins overlap rule |
 | `google_timeline.py` | Google Maps Timeline export parser (phone export and Takeout `Records.json`) |
 | `aggregate.py` | Anonymised all-users road union behind `/api/aggregate-roads` |

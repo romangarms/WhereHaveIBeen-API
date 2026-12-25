@@ -12,7 +12,9 @@ Imported history (imports.py) joins each entry as pseudo-devices named
 "import:<source>". Their fixes are fed after the recorder's for the same
 window, skipping every overlap bucket (UTC day) the recorder has a fix in, so
 OwnTracks wins wherever it was recording. The imports fingerprint is part of
-the cache key, so changing an import starts a fresh entry.
+the cache key, so changing an import starts a fresh entry. Google Photos is not
+folded in: payload() derives its part from the entry's covered days and adds
+merges it into the geometry, flights and stats.
 
 The recorder devices are merged into one timeline, using in each UTC hour the
 device with the most accurate fixes (recorder.pick_sources), and that timeline
@@ -39,6 +41,7 @@ import numpy as np
 import shapely
 from shapely.geometry import mapping
 
+import google_photos
 import imports
 import point_cache
 import recorder
@@ -59,6 +62,9 @@ MIN_REFRESH_SECONDS = Config.TRACK_MIN_REFRESH_SECONDS
 IMPORT_WINDOW_DAYS = 180
 # Windows are fetched concurrently (I/O bound) and consumed in order.
 FETCH_WORKERS = 4
+# Part of every ETag. Bump when payload() changes, or browsers keep the old
+# body until the account records something new.
+PAYLOAD_VERSION = 2
 # The recorder reads from/to as UTC but at minute granularity; fetch wider and
 # bound by tst exactly.
 FETCH_MARGIN = timedelta(days=1)
@@ -76,7 +82,7 @@ COORD_DECIMALS = 6
 
 FLIGHT_PARAMS = track.DEFAULT_FLIGHT_PARAMS
 PARAMS_FINGERPRINT = "|".join(str(x) for x in [
-    "track-v7", SIMPLIFY_M, OUT_SIMPLIFY_M, track.HEATMAP_CELL_DEG, track.CHUNK_KM, track.DENSIFY_KM,
+    "track-v8", SIMPLIFY_M, OUT_SIMPLIFY_M, track.HEATMAP_CELL_DEG, track.CHUNK_KM, track.DENSIFY_KM,
     FLIGHT_PARAMS.entry_kmh, FLIGHT_PARAMS.entry_alt_m, FLIGHT_PARAMS.entry_jump_km,
     FLIGHT_PARAMS.exit_kmh, FLIGHT_PARAMS.lookback_s, FLIGHT_PARAMS.stale_s,
     FLIGHT_PARAMS.acc_max_m, FLIGHT_PARAMS.min_dist_m,
@@ -110,7 +116,8 @@ class Spec:
         self.kind = kind
         self.username = username
         self.devices = sorted(devices)
-        self.import_sources = sorted(import_sources)
+        self.photos = imports.PHOTOS in import_sources
+        self.import_sources = sorted(s for s in import_sources if s != imports.PHOTOS)
         self.from_ts = from_ts
         self.to_ts = to_ts
         self.buffer_m = buffer_m if kind == "track" else None
@@ -148,6 +155,8 @@ class Entry:
         self.sources = {}
         self.pending = []
         self.device_latest = {}
+        # UTC days some source better than photos has a fix on.
+        self.covered_days = set()
         # In-memory only: when the recorder last confirmed there is nothing
         # newer, and the serialized response for the current content.
         self.checked_at = 0.0
@@ -158,8 +167,7 @@ class Entry:
         self.flights_buffer = None
         self.driving_area = 0.0
         self.flights_area = 0.0
-        self.countries = set()
-        self.us_states = set()
+        self.visited = regions.visited(())
         self.cells = {}
 
     def to_disk(self):
@@ -173,14 +181,14 @@ class Entry:
             "sources": self.sources,
             "pending": [tuple(f) for f in self.pending],
             "device_latest": self.device_latest,
+            "covered_days": self.covered_days,
             "trackers": {d: t.to_state() for d, t in self.trackers.items()},
             "driving": shapely.to_wkb(self.driving) if self.driving is not None else None,
             "flights_buffer": (shapely.to_wkb(self.flights_buffer)
                                if self.flights_buffer is not None else None),
             "driving_area": self.driving_area,
             "flights_area": self.flights_area,
-            "countries": self.countries,
-            "us_states": self.us_states,
+            "visited": tuple(self.visited),
             "cells": self.cells,
         }
 
@@ -197,6 +205,7 @@ class Entry:
         e.sources = data["sources"]
         e.pending = [track.Fix(*f) for f in data["pending"]]
         e.device_latest = data["device_latest"]
+        e.covered_days = data.get("covered_days", set())
         e.checked_at = e.computed_at or 0.0
         e.trackers = {d: track.DeviceTracker.from_state(s, FLIGHT_PARAMS)
                       for d, s in data["trackers"].items()}
@@ -205,8 +214,7 @@ class Entry:
                             if data["flights_buffer"] else None)
         e.driving_area = data["driving_area"]
         e.flights_area = data["flights_area"]
-        e.countries = data["countries"]
-        e.us_states = data["us_states"]
+        e.visited = regions.Visited(*data["visited"])
         e.cells = data["cells"]
         return e
 
@@ -411,6 +419,7 @@ def update(entry, now_ts):
     latest = entry.latest_tst
     earliest = entry.earliest_tst
     covered = set()
+    import_days = set()
     next_hour = max(entry.sources) + 1 if entry.sources else None
     settled_hour = recorder.source_bucket(now_ts - SETTLE_S) if spec.open_ended else None
     pending = []
@@ -523,6 +532,7 @@ def update(entry, now_ts):
             stats["points"] += len(fixes)
             stats["skipped"] += skipped
             fetched += len(fixes)
+            imports.covered_buckets(fixes, import_days)
             device = imports.device_name(source)
             i = 0
             for _, we in import_windows[source]:
@@ -541,9 +551,7 @@ def update(entry, now_ts):
                 for tracker in entry.trackers.values():
                     drawn.extend(tracker.flush())
             changed = _apply(entry, drawn)
-            countries, us_states = regions.visited(drawn.ground_points)
-            entry.countries |= countries
-            entry.us_states |= us_states
+            entry.visited = entry.visited.union(regions.visited(drawn.ground_points))
             if changed or entry.computed_at is None:
                 entry.driving_area = track.geometry_area_km2(entry.driving)
                 entry.flights_area = track.geometry_area_km2(entry.flights_buffer)
@@ -555,6 +563,7 @@ def update(entry, now_ts):
     entry.earliest_tst = earliest
     entry.pending = pending
     entry.device_latest = device_latest
+    entry.covered_days = entry.covered_days | covered | import_days
     entry.computed_at = now_ts
     entry.checked_at = now_ts
     entry.body = None
@@ -564,10 +573,10 @@ def update(entry, now_ts):
 
 def _settled(entry):
     """Trackers with the undecided hours and pending tail applied, plus the
-    geometry, countries and states that adds."""
+    geometry and places that adds."""
     if not entry.spec.open_ended:
         return entry.trackers, entry.driving, entry.driving_area, \
-            entry.flights_buffer, entry.flights_area, entry.countries, entry.us_states
+            entry.flights_buffer, entry.flights_area, entry.visited
     trackers = {}
     inc = track.Increment()
     for name, tracker in entry.trackers.items():
@@ -586,9 +595,8 @@ def _settled(entry):
                                        SIMPLIFY_M, OUT_SIMPLIFY_M)
         flights = track.merge_geometry(flights, polys)
         flights_area = track.geometry_area_km2(flights)
-    countries, us_states = regions.visited(inc.ground_points)
     return trackers, driving, driving_area, flights, flights_area, \
-        entry.countries | countries, entry.us_states | us_states
+        entry.visited.union(regions.visited(inc.ground_points))
 
 
 def _feature(geom):
@@ -603,25 +611,58 @@ def _range(spec, computed_at):
             "to": iso(spec.to_ts if spec.to_ts is not None else computed_at)}
 
 
+def _photo_fixes(entry):
+    """(photos to use, how many a better source covers) for the entry's range."""
+    spec = entry.spec
+    upper = spec.to_ts if spec.to_ts is not None else entry.computed_at
+    return imports.select(imports.load_fixes(spec.username, imports.PHOTOS),
+                          spec.from_ts, True, upper, entry.covered_days)
+
+
 def payload(entry):
     spec = entry.spec
+    photo_fixes = []
     base = {"range": _range(spec, entry.computed_at),
             "computed_at": int(entry.computed_at),
             "latest_tst": int(entry.latest_tst) if entry.latest_tst is not None else None,
             "earliest_tst": int(entry.earliest_tst) if entry.earliest_tst is not None else None,
             "imports": {s: dict(entry.import_stats.get(s, {"points": 0, "skipped": 0}))
                         for s in spec.import_sources}}
+    if spec.photos:
+        photo_fixes, skipped = _photo_fixes(entry)
+        base["imports"][imports.PHOTOS] = {"points": len(photo_fixes), "skipped": skipped}
+        if photo_fixes:
+            first, last = int(photo_fixes[0].tst), int(photo_fixes[-1].tst)
+            base["earliest_tst"] = min(first, base["earliest_tst"] or first)
+            base["latest_tst"] = max(last, base["latest_tst"] or last)
     if spec.kind == "heatmap":
         base["cell_deg"] = track.HEATMAP_CELL_DEG
         cells = track.add_heat_cells(entry.pending, dict(entry.cells), FLIGHT_PARAMS.acc_max_m)
+        track.add_heat_cells(google_photos.daily_visits(photo_fixes), cells)
         base["cells"] = [[gx, gy, n] for (gx, gy), n in sorted(cells.items())]
         return base
 
-    (trackers, driving, driving_area, flights_buf, flights_area,
-     countries, us_states) = _settled(entry)
+    trackers, driving, driving_area, flights_buf, flights_area, visited = _settled(entry)
+    driving_km = sum(t.driving_km for t in trackers.values())
+    flying_km = sum(t.flying_km for t in trackers.values())
+    flight_lists = [t.flights for t in trackers.values()]
+    if photo_fixes:
+        photos = google_photos.layer(photo_fixes, entry.covered_days)
+        driving = track.merge_geometry(driving, track.buffer_polylines(
+            photos.ground_lines, spec.buffer_m, 0, OUT_SIMPLIFY_M))
+        driving_area = track.geometry_area_km2(driving)
+        driving_km += photos.route_km
+        if photos.flights:
+            flights_buf = track.merge_geometry(flights_buf, track.buffer_polylines(
+                [fl["coords"] for fl in photos.flights], spec.buffer_m, SIMPLIFY_M, OUT_SIMPLIFY_M))
+            flights_area = track.geometry_area_km2(flights_buf)
+        flying_km += photos.flight_km
+        flight_lists.append(photos.flights)
+        visited = visited.union(regions.visited(
+            {regions.point_key(f.lon, f.lat) for f in photo_fixes}))
     flights = []
-    for t in trackers.values():
-        for fl in t.flights:
+    for legs in flight_lists:
+        for fl in legs:
             flights.append({
                 "type": "Feature",
                 "properties": {"start_tst": int(fl["start_tst"]), "end_tst": int(fl["end_tst"]),
@@ -631,7 +672,6 @@ def payload(entry):
                                              for x, y in fl["coords"]]},
             })
     flights.sort(key=lambda f: f["properties"]["start_tst"])
-    ts = list(trackers.values())
     # Imported speeds are estimates that only steer flight detection.
     measured = [t for d, t in trackers.items() if not imports.is_import_device(d)]
     base.update({
@@ -641,18 +681,23 @@ def payload(entry):
         "flights_buffer": _feature(flights_buf),
         "stats": {
             "driving": {
-                "distance_km": round(sum(t.driving_km for t in ts), 1),
+                "distance_km": round(driving_km, 1),
                 "area_km2": round(driving_area, 1),
                 "max_alt_m": round(max([t.max_alt_driving for t in measured] or [0.0]), 1),
                 "max_vel_kmh": round(max([t.max_vel_driving for t in measured] or [0.0]), 1),
             },
             "flying": {
-                "distance_km": round(sum(t.flying_km for t in ts), 1),
+                "distance_km": round(flying_km, 1),
                 "area_km2": round(flights_area, 1),
                 "max_alt_m": round(max([t.max_alt_flying for t in measured] or [0.0]), 1),
                 "max_vel_kmh": round(max([t.max_vel_flying for t in measured] or [0.0]), 1),
             },
-            "visited": {"countries": len(countries), "us_states": len(us_states)},
+            "visited": {
+                "countries": len(visited.countries), "us_states": len(visited.us_states),
+                "country_names": sorted(visited.countries),
+                "us_state_names": sorted(regions.STATE_NAMES[s] for s in visited.us_states),
+                "territory_names": sorted(visited.territories),
+            },
         },
     })
     return base
@@ -670,8 +715,10 @@ def etag(entry):
     or updated with newer fixes; stable across freshness checks that found
     nothing new. latest_tst would not do: a second device catching up can
     change an hour's source without being the newest."""
-    return '"%s-%d-%d"' % (entry.spec.key, int(entry.created_at),
-                          int(entry.computed_at * 1000))
+    tag = "%d-%s-%d-%d" % (PAYLOAD_VERSION, entry.spec.key, int(entry.created_at), int(entry.computed_at * 1000))
+    if entry.spec.photos:
+        tag += "-" + "_".join("%g" % c for c in google_photos.CUTOFFS)
+    return '"%s"' % tag
 
 
 def _recorder_has_newer(entry):

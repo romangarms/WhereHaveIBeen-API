@@ -213,7 +213,8 @@ MAX_RUN_FIXES = 2000
 @dataclass
 class Increment:
     """Polylines produced by one feed() that still need buffering, and the
-    spots it saw on the ground."""
+    spots its ground lines pass through. A lone fix between two flights draws
+    no line and is no spot either: it is usually a bad position in the air."""
     driving_lines: list
     flight_lines: list
     ground_points: set
@@ -354,8 +355,6 @@ class DeviceTracker:
 
             if f.acc is not None and f.acc >= p.acc_max_m:
                 continue
-            if not in_flight:
-                inc.ground_points.add(regions.point_key(f.lon, f.lat))
             last = self.last_kept
             gap = haversine_km(last.lat, last.lon, f.lat, f.lon) if last is not None else 0.0
             if last is not None and gap * 1000 <= p.min_dist_m:
@@ -409,6 +408,7 @@ class DeviceTracker:
         km = polyline_km(group)
         if not self.run_mode:
             inc.driving_lines.append(coords)
+            inc.ground_points.update(regions.point_key(lon, lat) for lon, lat in coords)
             self.driving_km += km
             return
         inc.flight_lines.append(coords)

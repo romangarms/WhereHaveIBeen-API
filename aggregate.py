@@ -150,7 +150,7 @@ def compute_union():
     for user in imports.usernames():
         if user.lower() in Config.DEMO_USERS:
             continue
-        for source in imports.list_imports(user):
+        for source in imports.track_sources(user):
             fixes, _ = imports.select(imports.load_fixes(user, source), None, True,
                                       now.timestamp(), covered.get(user.lower(), set()))
             if not fixes:
@@ -161,15 +161,15 @@ def compute_union():
     # Attach aggregate stats. These are single scalars across the whole
     # population (max speed/altitude anyone reached, combined distance, covered
     # area, countries and US states reached) — no per user breakdown, so nothing here can be traced to an individual.
-    countries, us_states = regions.visited(
+    visited = regions.visited(
         {regions.point_key(lon, lat) for seg in all_segments for lon, lat in seg})
     feature["properties"] = {
         "max_vel": round(float(max_vel), 1),
         "max_alt": round(float(max_alt), 1),
         "distance_km": round(track.segments_distance_km(all_segments), 1),
         "area_km2": round(area_km2, 1),
-        "countries": len(countries),
-        "us_states": len(us_states),
+        "countries": len(visited.countries),
+        "us_states": len(visited.us_states),
     }
     log.info("aggregate: done in %.1fs (%d segments)", time.time() - t0, len(all_segments))
     return feature

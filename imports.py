@@ -5,7 +5,8 @@ One file pair per (user, source) under IMPORT_DIR/<username>/: <source>.pkl
 holds the Fix list, <source>.json the metadata that /api/me/imports lists.
 Imports enter the track pipeline as pseudo-devices named "import:<source>"
 (see track_cache.update); a fix is dropped for any UTC day on which the
-recorder holds a fix, so OwnTracks wins wherever it was recording.
+recorder holds a fix, so OwnTracks wins wherever it was recording. Google Photos
+is the exception: it is merged into the finished track (google_photos.py), on days neither the recorder nor another import covers.
 """
 
 import json
@@ -21,7 +22,10 @@ from config import Config
 log = logging.getLogger("imports")
 
 IMPORT_DIR = Config.IMPORT_DIR
-SOURCES = ("google-timeline",)
+PHOTOS = "google-photos"
+# Sources dense enough to be folded into the track like a device.
+TRACK_SOURCES = ("google-timeline",)
+SOURCES = TRACK_SOURCES + (PHOTOS,)
 DEVICE_PREFIX = "import:"
 # Coverage granularity for "OwnTracks already has data here".
 OVERLAP_BUCKET_S = 86400
@@ -94,6 +98,12 @@ def list_imports(username):
         return dict(meta)
 
 
+def track_sources(username):
+    """Stored imports that count as recorded history. Photos do not: they only
+    add to the account's own map and stats, never to Wrapped or shared shapes."""
+    return sorted(s for s in list_imports(username) if s in TRACK_SOURCES)
+
+
 def fingerprint(username):
     """Changes whenever the user's imports change; part of every cache key."""
     meta = list_imports(username)
@@ -149,6 +159,8 @@ def load_fixes(username, source):
             fixes = [Fix(*f) for f in pickle.load(fh)]
     except FileNotFoundError:
         return []
+    if source not in TRACK_SOURCES:
+        return fixes
     upgraded = google_timeline.with_speeds(fixes)
     if upgraded is not fixes:
         _write_fixes(pkl, upgraded)

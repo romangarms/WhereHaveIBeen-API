@@ -21,6 +21,7 @@ from config import Config
 from models import db, User
 from auth import hash_password, password_matches, validate_password
 import aggregate
+import google_photos
 import google_timeline
 import imports
 import recorder
@@ -195,7 +196,7 @@ def _me_endpoint(kind):
         app.logger.error(f"{kind}: recorder error for {user.username}: {e}")
         return jsonify({"error": "Location recorder unavailable"}), 502
 
-    if not spec.devices and not spec.import_sources:
+    if not spec.devices and not spec.import_sources and not spec.photos:
         return jsonify(track_cache.empty_payload(spec, time.time())), 200
 
     refresh = request.args.get('refresh') == '1'
@@ -275,7 +276,12 @@ def me_import_put(source):
         return jsonify({"error": "The file is not valid JSON"}), 400
     del body
     try:
-        fixes, meta = google_timeline.parse(data)
+        if source == imports.PHOTOS:
+            fixes, meta = google_photos.parse(data)
+        else:
+            fixes, meta = google_timeline.parse(data)
+    except google_photos.PhotosFormatError as e:
+        return jsonify({"error": f"Not a Google Photos location file: {e}"}), 400
     except google_timeline.TimelineFormatError as e:
         return jsonify({"error": f"Not a Google Maps Timeline export: {e}"}), 400
     del data
@@ -344,7 +350,7 @@ def me_wrapped():
     except recorder.RecorderError as e:
         app.logger.error(f"wrapped: recorder error for {user.username}: {e}")
         return jsonify({"error": "Location recorder unavailable"}), 502
-    sources = sorted(imports.list_imports(user.username))
+    sources = imports.track_sources(user.username)
     if not devices and not sources:
         return jsonify({"year": year, "empty": True}), 200
     status, value = wrapped.get_personal(user.username, devices, sources,
@@ -367,7 +373,7 @@ def _wrapped_accounts():
         # list must not take the whole group down.
         try:
             devices = recorder.list_devices(u.username.lower())
-            sources = sorted(imports.list_imports(u.username))
+            sources = imports.track_sources(u.username)
             accounts.append((u.username, devices, sources, imports.fingerprint(u.username)))
         except (recorder.RecorderError, ValueError) as e:
             app.logger.warning(f"wrapped group: skipping {u.username}: {e}")
