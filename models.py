@@ -29,6 +29,12 @@ class User(db.Model):
     # Account status
     is_active = db.Column(db.Boolean, default=True, nullable=False)
 
+    @classmethod
+    def find(cls, username):
+        # The recorder stores data under the lowercased username, so names
+        # differing only by case would share one track.
+        return cls.query.filter(db.func.lower(cls.username) == username.lower()).first()
+
     def __repr__(self):
         return f'<User {self.username}>'
 

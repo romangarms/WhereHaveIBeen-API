@@ -102,7 +102,7 @@ def _basic_auth_user():
         return None
     if not username or not password:
         return None
-    user = User.query.filter_by(username=username).first()
+    user = User.find(username)
     if not user or not password_matches(password, user.password_hash):
         return None
     return user
@@ -507,7 +507,7 @@ def auth_verify():
         return '', 401
 
     # Find user in database
-    user = User.query.filter_by(username=username).first()
+    user = User.find(username)
 
     if not user or not password_matches(password, user.password_hash):
         app.logger.warning(f"ForwardAuth: Failed auth for username: {username}")
@@ -555,7 +555,7 @@ def auth_verify():
 
     # Return 200 with X-Forwarded-User header for downstream services
     response = app.make_response('')
-    response.headers['X-Forwarded-User'] = username
+    response.headers['X-Forwarded-User'] = user.username
 
     # --- WRITES ---
     # The recorder builds its storage path owntracks/<u>/<d> from the request's
@@ -627,7 +627,7 @@ def register():
         return jsonify({"error": "Device name must be 1-50 characters"}), 400
 
     # Check if user already exists
-    existing_user = User.query.filter_by(username=username).first()
+    existing_user = User.find(username)
     if existing_user:
         return jsonify({"error": "Username already exists"}), 400
 
@@ -669,7 +669,7 @@ def delete_account():
     if not username or not password:
         return jsonify({"error": "Username and password required"}), 400
 
-    user = User.query.filter_by(username=username).first()
+    user = User.find(username)
     if not user or not password_matches(password, user.password_hash):
         return jsonify({"error": "Invalid credentials"}), 401
 
