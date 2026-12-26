@@ -1,7 +1,8 @@
 """
-Google Photos locations -> spots, routes and flights for the per-user track.
+Photo locations -> spots, routes and flights for the per-user track.
 
-The file comes from scripts/google-photos-export.js in the site's repo. Photos
+The files come from scripts/google-photos-export.js and icloud-photos-export.js in
+the site's repo. Photos
 are far too sparse for the flight detection in track.py, so they never join a
 DeviceTracker: consecutive photos are linked by the cutoffs in Cutoffs instead,
 and a gap that fits neither a route nor a flight is left undrawn. The result is
@@ -84,7 +85,7 @@ def parse(data):
     """Decoded export JSON -> (fixes sorted by tst, meta)."""
     if (not isinstance(data, dict) or data.get("format") != FORMAT
             or not isinstance(data.get("photos"), list)):
-        raise PhotosFormatError("expected the file saved by google-photos-export.js")
+        raise PhotosFormatError("expected the file saved by a photo export script")
     counts = {"from_others": 0, "duplicates": 0, "conflicts": 0, "skipped": 0}
     fixes = set()
     for p in data["photos"]:
@@ -110,6 +111,18 @@ def parse(data):
         meta["first_tst"] = int(fixes[0].tst)
         meta["last_tst"] = int(fixes[-1].tst)
     return fixes, meta
+
+
+def combine(files):
+    """Several imports as one. The same photo often sits in more than one
+    library with slightly different coordinates, so a second that an earlier
+    file has a photo in is taken from that file alone."""
+    fixes, seen = [], set()
+    for file_fixes in files:
+        new = [f for f in file_fixes if int(f.tst) not in seen]
+        seen.update(int(f.tst) for f in new)
+        fixes.extend(new)
+    return _drop_conflicts(sorted(fixes, key=lambda f: f.tst))[0]
 
 
 def link(a, b, cutoffs=CUTOFFS):

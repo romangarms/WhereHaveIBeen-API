@@ -12,8 +12,8 @@ Imported history (imports.py) joins each entry as pseudo-devices named
 "import:<source>". Their fixes are fed after the recorder's for the same
 window, skipping every overlap bucket (UTC day) the recorder has a fix in, so
 OwnTracks wins wherever it was recording. The imports fingerprint is part of
-the cache key, so changing an import starts a fresh entry. Google Photos is not
-folded in: payload() derives its part from the entry's covered days and adds
+the cache key, so changing an import starts a fresh entry. Photos are not
+folded in: payload() derives their part from the entry's covered days and
 merges it into the geometry, flights and stats.
 
 The recorder devices are merged into one timeline, using in each UTC hour the

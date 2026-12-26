@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from datetime import datetime, timezone
 
@@ -9,6 +10,7 @@ from test_api import fake_recorder  # noqa: F401
 import google_timeline
 import imports
 import track_cache
+from track import Fix
 
 DAY = 86400
 
@@ -198,31 +200,68 @@ def test_load_upgrades_speedless_import_in_place():
     cruise = path_segment(T0, [(6 * i, 47.0 + i * 0.75, -122.0) for i in range(8)])
     fixes, meta = google_timeline.parse([cruise])
     stale = [f._replace(vel=0.0) for f in fixes]
-    imports.save("dave", "google-timeline", stale, meta)
+    import_id = imports.add("dave", "google-timeline", stale, meta)["id"]
     try:
         loaded = imports.load_fixes("dave", "google-timeline")
         assert loaded == fixes
-        with open(imports._paths("dave", "google-timeline")[0], "rb") as fh:
+        with open(imports._paths("dave", import_id)[0], "rb") as fh:
             import pickle
             assert [f.vel for f in loaded] == [row[3] for row in pickle.load(fh)]
     finally:
-        imports.delete("dave", "google-timeline")
+        imports.delete("dave", import_id)
 
 
 def test_storage_roundtrip_and_fingerprint():
     fixes, meta = google_timeline.parse(sample_export())
     assert imports.list_imports("carol") == {}
     assert imports.fingerprint("carol") == ""
-    row = imports.save("carol", "google-timeline", fixes, meta)
+    row = imports.add("carol", "google-timeline", fixes, meta, "Timeline.json")
     assert row["source"] == "google-timeline" and row["points"] == 10
-    assert imports.list_imports("carol")["google-timeline"]["imported_at"] == row["imported_at"]
-    assert imports.fingerprint("carol") == f"google-timeline:{row['imported_at']}"
+    assert imports.list_imports("carol") == {row["id"]: row}
+    assert imports.fingerprint("carol") == f"{row['id']}:{row['imported_at']}"
     assert imports.load_fixes("carol", "google-timeline") == fixes
-    assert imports.delete("carol", "google-timeline") is True
-    assert imports.delete("carol", "google-timeline") is False
+    assert imports.delete("carol", row["id"]) is True
+    assert imports.delete("carol", row["id"]) is False
     assert imports.list_imports("carol") == {}
     with pytest.raises(ValueError):
-        imports.save("carol", "other", fixes, meta)
+        imports.add("carol", "other", fixes, meta)
+    with pytest.raises(ValueError):
+        imports.delete("carol", "../dave/google-timeline")
+
+
+def test_import_id_without_suffix():
+    """Files named after the source alone are listed, used and removable."""
+    fixes, meta = google_timeline.parse(sample_export())
+    row = imports.add("carol", "google-timeline", fixes, meta)
+    for new, old in zip(imports._paths("carol", row["id"]), imports._paths("carol", "google-timeline")):
+        os.rename(new, old)
+    imports._forget("carol")
+    assert list(imports.list_imports("carol")) == ["google-timeline"]
+    assert imports.load_fixes("carol", "google-timeline") == fixes
+    assert imports.delete("carol", "google-timeline") is True
+
+
+def test_overlapping_timelines_use_the_fullest_file_each_day():
+    def fixes(day, lat, count):
+        return [Fix(lat, -122.0, T0 + day * DAY + i * 60, 0.0, 0.0, None) for i in range(count)]
+    first = fixes(0, 47.0, 3) + fixes(1, 47.0, 1)
+    second = fixes(1, 47.1, 2) + fixes(2, 47.1, 1)
+    a = imports.add("carol", "google-timeline", first, {"points": 4})
+    b = imports.add("carol", "google-timeline", second, {"points": 3})
+    try:
+        combined = imports.load_fixes("carol", "google-timeline")
+        assert [(f.lat, f.tst) for f in combined] == [
+            (f.lat, f.tst) for f in fixes(0, 47.0, 3) + second]
+        imports.delete("carol", b["id"])
+        assert [f.tst for f in imports.load_fixes("carol", "google-timeline")] == [f.tst for f in first]
+    finally:
+        clear("carol")
+    assert a["id"] != b["id"]
+
+
+def clear(username):
+    for import_id in imports.list_imports(username):
+        imports.delete(username, import_id)
 
 
 def _export_bytes(segments):
@@ -253,25 +292,26 @@ def old_history(base):
 def test_import_endpoints(client, fake_recorder):  # noqa: F811
     base = fake_recorder["base"]
     old_range = {"from": iso(base - 3 * 365 * DAY), "to": iso(base - 365 * DAY)}
-    imports.delete("alice", "google-timeline")
+    clear("alice")
 
     assert client.get("/api/me/imports").status_code == 401
     assert client.get("/api/me/imports", headers=basic("alice")).json == {"imports": []}
-    assert client.put("/api/me/imports/nope", data=b"[]", headers=basic("alice")).status_code == 404
-    r = client.put("/api/me/imports/google-timeline", data=b"{not json", headers=basic("alice"))
+    assert client.delete("/api/me/imports/nope", headers=basic("alice")).status_code == 404
+    r = client.post("/api/me/imports", data=b"{not json", headers=basic("alice"))
     assert r.status_code == 400 and "JSON" in r.json["error"]
-    r = client.put("/api/me/imports/google-timeline", data=b'{"foo": 1}', headers=basic("alice"))
+    r = client.post("/api/me/imports", data=b'{"foo": 1}', headers=basic("alice"))
     assert r.status_code == 400 and "Timeline" in r.json["error"]
-    r = client.put("/api/me/imports/google-timeline", data=b"[]", headers=basic("alice"))
+    r = client.post("/api/me/imports", data=b"[]", headers=basic("alice"))
     assert r.status_code == 400 and "no usable" in r.json["error"]
 
     before = get_settled(client, "/api/me/track")
     assert before.status_code == 200 and before.json["imports"] == {}
 
-    r = client.put("/api/me/imports/google-timeline", data=_export_bytes(old_history(base)),
+    r = client.post("/api/me/imports", data=_export_bytes(old_history(base)),
                    headers=basic("alice"))
     assert r.status_code == 200
     assert r.json["points"] == 5 and r.json["source"] == "google-timeline"
+    added = r.json["id"]
     listed = client.get("/api/me/imports", headers=basic("alice")).json["imports"]
     assert [row["source"] for row in listed] == ["google-timeline"]
 
@@ -294,33 +334,33 @@ def test_import_endpoints(client, fake_recorder):  # noqa: F811
     r = get_settled(client, "/api/me/heatmap", **old_range)
     assert r.status_code == 200 and len(r.json["cells"]) == 3
 
-    r = client.delete("/api/me/imports/google-timeline", headers=basic("alice"))
+    r = client.delete(f"/api/me/imports/{added}", headers=basic("alice"))
     assert r.status_code == 200 and r.json == {"removed": True}
     r = get_settled(client, "/api/me/track", **old_range)
     assert r.status_code == 200 and r.json["imports"] == {} and r.json["latest_tst"] is None
-    assert client.delete("/api/me/imports/google-timeline", headers=basic("alice")).json == {"removed": False}
+    assert client.delete(f"/api/me/imports/{added}", headers=basic("alice")).json == {"removed": False}
 
 
 def test_import_without_recorder_devices(client, fake_recorder, monkeypatch):  # noqa: F811
     import recorder
     monkeypatch.setattr(recorder, "list_devices", lambda user: [])
     base = fake_recorder["base"]
-    imports.delete("alice", "google-timeline")
+    clear("alice")
     r = get_settled(client, "/api/me/track")
     assert r.status_code == 200 and r.json["latest_tst"] is None
 
-    r = client.put("/api/me/imports/google-timeline", data=_export_bytes(old_history(base)),
+    r = client.post("/api/me/imports", data=_export_bytes(old_history(base)),
                    headers=basic("alice"))
     assert r.status_code == 200
     r = get_settled(client, "/api/me/track", **{"from": iso(base - 3 * 365 * DAY)})
     assert r.status_code == 200
     # Nothing in the recorder, so the fix on the recorder's first day is kept too.
     assert r.json["imports"] == {"google-timeline": {"points": 5, "skipped": 0}}
-    imports.delete("alice", "google-timeline")
+    clear("alice")
 
 
 def test_upload_limit(client, monkeypatch):
     monkeypatch.setitem(client.application.config, "MAX_CONTENT_LENGTH", 100)
-    r = client.put("/api/me/imports/google-timeline", data=b"[" + b" " * 200 + b"]",
+    r = client.post("/api/me/imports", data=b"[" + b" " * 200 + b"]",
                    headers=basic("alice"))
     assert r.status_code == 413 and "too large" in r.json["error"]

@@ -228,11 +228,11 @@ def test_aggregate_includes_imports_where_recorder_has_none(monkeypatch):
     without = aggregate.compute_union()["properties"]
 
     imported, meta = parse_timeline(old_history(base))
-    imports.save("alice", "google-timeline", imported, meta)
+    import_id = imports.add("alice", "google-timeline", imported, meta)["id"]
     try:
         with_import = aggregate.compute_union()["properties"]
     finally:
-        imports.delete("alice", "google-timeline")
+        imports.delete("alice", import_id)
     # The 2-year-old drive adds area and distance; the fix on a recorder day does not.
     assert with_import["area_km2"] > without["area_km2"]
     assert with_import["distance_km"] == pytest.approx(without["distance_km"] + 11.1, abs=0.3)

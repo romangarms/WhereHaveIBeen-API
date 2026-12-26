@@ -153,7 +153,7 @@ def _parse_me_args(user, kind):
         buffer_m = max(track_cache.MIN_BUFFER_M, min(track_cache.MAX_BUFFER_M, buffer_m))
 
     devices = _user_devices(user)
-    sources = sorted(imports.list_imports(user.username))
+    sources = imports.sources(user.username)
     try:
         return track_cache.Spec(kind, user.username, devices, from_ts, to_ts, buffer_m,
                                 import_sources=sources,
@@ -241,9 +241,12 @@ def me_heatmap():
     return _me_endpoint('heatmap')
 
 
+IMPORT_NAME_MAX = 100
+
+
 def _import_rows(username):
     meta = imports.list_imports(username)
-    return [meta[s] for s in sorted(meta)]
+    return sorted(meta.values(), key=lambda row: (row.get("imported_at", 0), row["id"]))
 
 
 @app.route('/api/me/imports', methods=['GET'])
@@ -254,19 +257,24 @@ def me_imports():
     return jsonify({"imports": _import_rows(user.username)}), 200
 
 
-@app.route('/api/me/imports/<source>', methods=['PUT'])
-def me_import_put(source):
+def _parse_import(data):
+    """(source, fixes, meta) for an uploaded file, recognised by its content."""
+    if isinstance(data, dict) and data.get("format") == google_photos.FORMAT:
+        return (imports.PHOTOS, *google_photos.parse(data))
+    return ("google-timeline", *google_timeline.parse(data))
+
+
+@app.route('/api/me/imports', methods=['POST'])
+def me_import_add():
     """
-    Replace the user's import from one source with the uploaded export file
-    (the request body is the raw JSON the provider produced). Every cached
+    Add the uploaded file (the raw request body) as a new import; the ones
+    already stored are left alone. ?name= is a label for the list. Every cached
     track for the user is dropped so the next /api/me/* call recomputes with
     the new history.
     """
     user, denied = _require_user()
     if denied:
         return denied
-    if source not in imports.SOURCES:
-        return jsonify({"error": "Unknown import source"}), 404
     body = request.get_data(cache=False)
     if not body:
         return jsonify({"error": "Empty upload"}), 400
@@ -276,34 +284,31 @@ def me_import_put(source):
         return jsonify({"error": "The file is not valid JSON"}), 400
     del body
     try:
-        if source == imports.PHOTOS:
-            fixes, meta = google_photos.parse(data)
-        else:
-            fixes, meta = google_timeline.parse(data)
-    except google_photos.PhotosFormatError as e:
-        return jsonify({"error": f"Not a Google Photos location file: {e}"}), 400
-    except google_timeline.TimelineFormatError as e:
-        return jsonify({"error": f"Not a Google Maps Timeline export: {e}"}), 400
+        source, fixes, meta = _parse_import(data)
+    except (google_photos.PhotosFormatError, google_timeline.TimelineFormatError) as e:
+        return jsonify({"error": "Not a Google Maps Timeline export or a file saved by a "
+                                 f"photo export script: {e}"}), 400
     del data
     if not fixes:
-        return jsonify({"error": "The export contains no usable location points"}), 400
-    row = imports.save(user.username, source, fixes, meta)
+        return jsonify({"error": "The file contains no usable location points"}), 400
+    name = request.args.get('name', '').strip()[:IMPORT_NAME_MAX] or None
+    row = imports.add(user.username, source, fixes, meta, name)
     track_cache.clear_user(user.username)
-    app.logger.info(f"imports: {user.username} imported {len(fixes)} points from {source}")
+    app.logger.info(f"imports: {user.username} added {row['id']} with {len(fixes)} points")
     return jsonify(row), 200
 
 
-@app.route('/api/me/imports/<source>', methods=['DELETE'])
-def me_import_delete(source):
+@app.route('/api/me/imports/<import_id>', methods=['DELETE'])
+def me_import_delete(import_id):
     user, denied = _require_user()
     if denied:
         return denied
-    if source not in imports.SOURCES:
-        return jsonify({"error": "Unknown import source"}), 404
-    removed = imports.delete(user.username, source)
+    if not imports.is_import_id(import_id):
+        return jsonify({"error": "Unknown import"}), 404
+    removed = imports.delete(user.username, import_id)
     if removed:
         track_cache.clear_user(user.username)
-        app.logger.info(f"imports: {user.username} removed {source}")
+        app.logger.info(f"imports: {user.username} removed {import_id}")
     return jsonify({"removed": removed}), 200
 
 
