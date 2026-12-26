@@ -80,10 +80,13 @@ def test_covered_day_breaks_links():
     assert broken.route_km == 0 and len(broken.ground_lines) == 2
 
 
-def test_combine_counts_a_shared_photo_once():
-    google = [fix(0), fix(1)]
-    icloud = [fix(0, 0.01)._replace(tst=T0 + 0.4), fix(2)]
-    assert google_photos.combine([google, icloud]) == [fix(0), fix(1), fix(2)]
+def test_library_with_shifted_times_adds_no_distance():
+    google = [fix(h, h * 5) for h in range(4)]
+    icloud = [f._replace(tst=f.tst + 2 * 3600 + 1) for f in google[:3]]
+    ids = [imports.add("alice", "google-photos", fixes, {})["id"] for fixes in (google, icloud)]
+    assert imports.load_fixes("alice", "google-photos") == google
+    imports.delete("alice", ids[0])
+    assert imports.load_fixes("alice", "google-photos") == icloud
 
 
 def test_layer_priority_and_undo(client, fake_recorder):  # noqa: F811

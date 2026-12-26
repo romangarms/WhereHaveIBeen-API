@@ -64,7 +64,7 @@ IMPORT_WINDOW_DAYS = 180
 FETCH_WORKERS = 4
 # Part of every ETag. Bump when payload() changes, or browsers keep the old
 # body until the account records something new.
-PAYLOAD_VERSION = 2
+PAYLOAD_VERSION = 3
 # The recorder reads from/to as UTC but at minute granularity; fetch wider and
 # bound by tst exactly.
 FETCH_MARGIN = timedelta(days=1)

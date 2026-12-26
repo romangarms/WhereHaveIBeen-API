@@ -191,7 +191,8 @@ def _load_one(username, import_id):
 
 def _fullest_per_day(files):
     """Each UTC day from the file with the most fixes on it. Two exports of the
-    same days differ slightly, so mixing them would zigzag between both."""
+    same days differ slightly, so mixing them would zigzag between both: photo
+    libraries disagree on a photo's time by seconds or whole hours."""
     best = {}
     for fixes in files:
         days = {}
@@ -205,14 +206,10 @@ def _fullest_per_day(files):
 
 @lru_cache(maxsize=8)
 def _combined(username, source, _fingerprint):
-    import google_photos
     meta = list_imports(username)
     ids = sorted((i for i in meta if source_of(i) == source),
                  key=lambda i: (meta[i].get("imported_at", 0), i))
-    files = [_load_one(username, i) for i in ids]
-    if len(files) < 2:
-        return files[0] if files else []
-    return google_photos.combine(files) if source == PHOTOS else _fullest_per_day(files)
+    return _fullest_per_day([_load_one(username, i) for i in ids])
 
 
 def load_fixes(username, source):

@@ -113,18 +113,6 @@ def parse(data):
     return fixes, meta
 
 
-def combine(files):
-    """Several imports as one. The same photo often sits in more than one
-    library with slightly different coordinates, so a second that an earlier
-    file has a photo in is taken from that file alone."""
-    fixes, seen = [], set()
-    for file_fixes in files:
-        new = [f for f in file_fixes if int(f.tst) not in seen]
-        seen.update(int(f.tst) for f in new)
-        fixes.extend(new)
-    return _drop_conflicts(sorted(fixes, key=lambda f: f.tst))[0]
-
-
 def link(a, b, cutoffs=CUTOFFS):
     """"route", "flight" or None for two consecutive photos."""
     km = haversine_km(a.lat, a.lon, b.lat, b.lon)

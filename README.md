@@ -194,8 +194,8 @@ to the iOS app (`whib-*`).
 Imported history is part of every track and heatmap. The recorder wins wherever
 it was running: on any UTC day that has a recorder fix, imported points are
 skipped. Photos rank below the Timeline: they add spots, routes and flights only on
-days neither covers. Where Timeline files overlap, each UTC day comes from the
-file with the most points; a photo in several files counts once. The track and heatmap responses report the outcome per source in
+days neither covers. Where files of the same kind overlap, each UTC day comes
+from the one with the most points. The track and heatmap responses report the outcome per source in
 `"imports": {"google-timeline": {"points": <used>, "skipped": <dropped>}}`.
 
 **Query parameters** (`/api/me/track` and `/api/me/heatmap`):
@@ -284,6 +284,16 @@ Authorization: Basic <base64(username:password)>
 One dissolved GeoJSON Feature covering every user's roads, with population-level
 `properties`: `max_vel`, `max_alt`, `distance_km`, `area_km2`, `countries`,
 `us_states`. Returns `503` with `Retry-After` while the cache warms.
+
+```
+GET /api/me/roads-share
+Authorization: Basic <base64(username:password)>
+```
+
+`{"exclusive_share": 0.41}`: the fraction of that shape's area only the
+authenticated account has driven. Area two or more accounts share counts for
+nobody, so the shares of all accounts add up to at most 1. `null` when the
+account has no roads in the shape; `503` as above.
 
 ## Configuration
 
