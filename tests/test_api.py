@@ -207,12 +207,13 @@ def test_aggregate_gains_area_km2(monkeypatch):
     monkeypatch.setattr(recorder, "list_devices", lambda u: ["phone"])
     monkeypatch.setattr(recorder, "fetch_points",
                         lambda u, d, f, t: pts if f.year == 2024 and f.month == 8 else [])
-    feature = aggregate.compute_union()
+    feature, exclusive = aggregate.compute_union()
+    assert exclusive == {"alice": pytest.approx(1.0)}
     assert set(feature["properties"]) == {"max_vel", "max_alt", "distance_km", "area_km2",
                                           "countries", "us_states"}
     assert feature["properties"]["area_km2"] > 0
     assert feature["properties"]["max_vel"] == 850
-    assert "stats-v6" in aggregate.PARAMS_FINGERPRINT
+    assert "stats-v7" in aggregate.PARAMS_FINGERPRINT
 
 
 def test_aggregate_includes_imports_where_recorder_has_none(monkeypatch):
@@ -225,12 +226,12 @@ def test_aggregate_includes_imports_where_recorder_has_none(monkeypatch):
     monkeypatch.setattr(recorder, "list_devices", lambda u: ["phone"])
     monkeypatch.setattr(recorder, "fetch_points",
                         lambda u, d, f, t: [p for p in pts if f.timestamp() <= p["tst"] <= t.timestamp()])
-    without = aggregate.compute_union()["properties"]
+    without = aggregate.compute_union()[0]["properties"]
 
     imported, meta = parse_timeline(old_history(base))
     import_id = imports.add("alice", "google-timeline", imported, meta)["id"]
     try:
-        with_import = aggregate.compute_union()["properties"]
+        with_import = aggregate.compute_union()[0]["properties"]
     finally:
         imports.delete("alice", import_id)
     # The 2-year-old drive adds area and distance; the fix on a recorder day does not.
@@ -300,6 +301,19 @@ def test_aggregate_etag(client, fake_recorder, monkeypatch):
     assert r.status_code == 200 and r.headers["ETag"] == '"agg-1700000000"'
     r2 = client.get("/api/aggregate-roads", headers={**basic("alice"), "If-None-Match": r.headers["ETag"]})
     assert r2.status_code == 304
+
+
+def test_roads_share_is_the_callers_own(client, monkeypatch):
+    monkeypatch.setattr(aggregate, "_cache", {
+        "geojson": {}, "exclusive": {"alice": 0.25, "carol": 0.5}, "computed_at": time.time(),
+        "params_fingerprint": aggregate.PARAMS_FINGERPRINT})
+    assert client.get("/api/me/roads-share").status_code == 401
+    r = client.get("/api/me/roads-share", headers=basic("alice"))
+    assert r.get_json() == {"exclusive_share": 0.25}
+
+    monkeypatch.setitem(aggregate._cache, "exclusive", {"carol": 0.5})
+    r = client.get("/api/me/roads-share", headers=basic("alice"))
+    assert r.get_json() == {"exclusive_share": None}
 
 
 def test_update_reports_progress_per_window(fake_recorder, monkeypatch):

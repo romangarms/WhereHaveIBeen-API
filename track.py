@@ -5,7 +5,7 @@ drawable polylines -> buffered, dissolved corridors and stats.
 Two callers with different rules share this module:
 
 - aggregate.py keeps its per-point speed/jump cutoff and buffers everything in
-  one projection in a single pass (filter_to_segments + dissolve_segments).
+  one projection in a single pass (filter_to_segments + dissolve_groups).
 - The per-user endpoints use the episodic flight detection ported from the web
   app (static/js/manageData.js: detectFlights / filterData) through
   DeviceTracker, which streams fixes so an open-ended cache entry can be
@@ -514,22 +514,7 @@ def _as_multipolygon(geom):
     return MultiPolygon(parts) if parts else None
 
 
-def dissolve_segments(segments, buffer_m, simplify_m, out_simplify_m):
-    """
-    Buffer every segment in one AEQD centred on all coordinates, dissolve,
-    simplify. Returns (geometry in WGS84 or None, area_km2 measured in that
-    projection).
-    """
-    if not segments:
-        return None, 0.0
-    sx = sy = n = 0
-    for seg in segments:
-        for lon, lat in seg:
-            sx += lon
-            sy += lat
-            n += 1
-    to_metric, to_wgs84 = build_transformers(sx / n, sy / n)
-
+def _buffer_union(segments, to_metric, buffer_m, simplify_m):
     polys = []
     for seg in segments:
         line_m = shapely_transform(to_metric, LineString(seg))
@@ -538,13 +523,43 @@ def dissolve_segments(segments, buffer_m, simplify_m, out_simplify_m):
         if line_m.is_empty:
             continue
         polys.append(line_m.buffer(buffer_m, quad_segs=2))
+    return union_batched(polys)
 
-    dissolved = union_batched(polys)
-    if dissolved is None or dissolved.is_empty:
-        return None, 0.0
+
+def dissolve_groups(groups, buffer_m, simplify_m, out_simplify_m):
+    """
+    Buffer the segments of every group ({key: segments}) in one AEQD centred
+    on all coordinates and dissolve them together. Returns (simplified geometry
+    in WGS84 or None, {key: fraction of its area that no other group covers}).
+    """
+    coords = [c for segments in groups.values() for seg in segments for c in seg]
+    if not coords:
+        return None, {}
+    to_metric, to_wgs84 = build_transformers(sum(lon for lon, _ in coords) / len(coords),
+                                             sum(lat for _, lat in coords) / len(coords))
+    shapes = {}
+    for key, segments in groups.items():
+        shape = _buffer_union(segments, to_metric, buffer_m, simplify_m)
+        if shape is not None and not shape.is_empty:
+            shapes[key] = shape
+    if not shapes:
+        return None, {}
+
+    dissolved, shared = Polygon(), Polygon()
+    for shape in shapes.values():
+        # Shapes that only touch intersect in lines, which a union with
+        # polygons may reject.
+        shared = unary_union([shared] + _polygon_parts(dissolved.intersection(shape)))
+        dissolved = dissolved.union(shape)
+
+    # Measured on the ellipsoid: the AEQD inflates area far from its centre,
+    # which would favour whoever travelled furthest.
+    total = geometry_area_km2(shapely_transform(to_wgs84, dissolved))
+    exclusive = {key: geometry_area_km2(shapely_transform(to_wgs84, shape.difference(shared))) / total
+                 for key, shape in shapes.items()}
     if out_simplify_m > 0:
         dissolved = dissolved.simplify(out_simplify_m)
-    return shapely_transform(to_wgs84, dissolved), dissolved.area / 1e6
+    return shapely_transform(to_wgs84, dissolved), exclusive
 
 
 _GEOD = Geod(ellps="WGS84")

@@ -447,10 +447,28 @@ def aggregate_roads():
     refresh = request.args.get('refresh') == '1'
     geojson, ready = aggregate.get_cached_or_compute(force=refresh)
     if not ready:
-        resp = jsonify({"error": "Aggregate is being computed, try again shortly."})
-        resp.headers['Retry-After'] = '30'
-        return resp, 503
+        return _aggregate_warming()
     return _cached_json(aggregate.response_bytes(), aggregate.etag(), refresh)
+
+
+def _aggregate_warming():
+    resp = jsonify({"error": "Aggregate is being computed, try again shortly."})
+    resp.headers['Retry-After'] = '30'
+    return resp, 503
+
+
+@app.route('/api/me/roads-share', methods=['GET'])
+def me_roads_share():
+    """How much of the aggregate shape only the authenticated account has
+    driven, 0..1, or null when none of its roads are in it."""
+    user, denied = _require_user()
+    if denied:
+        return denied
+    _, ready = aggregate.get_cached_or_compute()
+    if not ready:
+        return _aggregate_warming()
+    body = json.dumps({"exclusive_share": aggregate.exclusive_share(user.username)}).encode()
+    return _cached_json(body, '"' + hashlib.sha256(body).hexdigest()[:32] + '"', False)
 
 
 @app.route('/auth/verify', methods=['GET'])

@@ -258,7 +258,7 @@ def test_aggregate_counts_the_same_drive_once(history, monkeypatch):
     history["phone"] += drive
     monkeypatch.setattr(recorder, "list_users", lambda: ["alice"])
     monkeypatch.setattr(recorder, "list_devices", lambda user: ["phone"])
-    alone = aggregate.compute_union()["properties"]
+    alone = aggregate.compute_union()[0]["properties"]
     history[APP] += drive[::2]
     monkeypatch.setattr(recorder, "list_devices", lambda user: ["phone", APP])
-    assert aggregate.compute_union()["properties"] == alone
+    assert aggregate.compute_union()[0]["properties"] == alone

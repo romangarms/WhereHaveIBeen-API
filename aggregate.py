@@ -12,6 +12,9 @@ shapely.unary_union. The result is a single GeoJSON Feature with empty
 properties -- no usernames, no counts, no timestamps -- so there is no per-user
 structure left to filter down to an individual.
 
+How much of the shape only one account has driven is kept beside the feature,
+never in it, and each account is served its own figure alone (exclusive_share).
+
 Accepted residual risk (k=1, per product decision): a road that only one person
 ever drove still appears as a spur, so presence on a unique road is inferable.
 The merged shape only guarantees you cannot *select* one person's data out of it.
@@ -52,7 +55,7 @@ CACHE_PATH = Config.AGGREGATE_CACHE_PATH
 # A fingerprint of every config value that changes the OUTPUT geometry. If any
 # of these change, a persisted cache from an older config is treated as stale.
 PARAMS_FINGERPRINT = "|".join(str(x) for x in [
-    "stats-v6",  # bump when the output shape changes (e.g. added stats properties)
+    "stats-v7",  # bump when the output shape changes (e.g. added stats properties)
     FROM_DATE, WINDOW_DAYS, BUFFER_M, SIMPLIFY_M, OUT_SIMPLIFY_M,
     ACC_MAX_M, MIN_DIST_M, FLIGHT_SPEED_KMH, FLIGHT_JUMP_KM,
 ])
@@ -60,7 +63,7 @@ PARAMS_FINGERPRINT = "|".join(str(x) for x in [
 _EMPTY_FEATURE = {"type": "Feature", "properties": {"empty": True}, "geometry": None}
 
 # --- in-memory cache + concurrency guards ---
-_cache = None            # dict: {"geojson", "computed_at", "params_fingerprint"}
+_cache = None            # dict: {"geojson", "exclusive", "computed_at", "params_fingerprint"}
 _lock = threading.Lock()
 _computing = False        # True while a (foreground or background) compute runs
 
@@ -77,18 +80,6 @@ def filter_to_segments(points):
     return track.filter_to_segments(points, ACC_MAX_M, MIN_DIST_M, FLIGHT_SPEED_KMH, FLIGHT_JUMP_KM)
 
 
-def _segments_to_feature(segments):
-    """Buffer each segment in metres, dissolve all, simplify, return (Feature, area_km2).
-    The area is geodesic, as in the per-user track, so a user's share of the
-    shape compares like with like; the single AEQD used for buffering
-    inflates area far from its centre."""
-    geom, _ = track.dissolve_segments(segments, BUFFER_M, SIMPLIFY_M, OUT_SIMPLIFY_M)
-    if geom is None:
-        return dict(_EMPTY_FEATURE), 0.0
-    return ({"type": "Feature", "properties": {}, "geometry": mapping(geom)},
-            track.geometry_area_km2(geom))
-
-
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
@@ -98,10 +89,11 @@ def _fix_points(fixes):
 
 
 def compute_union():
-    """Read every user's track, buffer per-user, dissolve into one Feature."""
+    """Read every user's track, buffer per-user, dissolve into one Feature.
+    Returns (feature, {lowercase username: fraction of the area only they drove})."""
     t0 = time.time()
     now = datetime.now(timezone.utc)
-    all_segments = []
+    segments_by_user = {}
     # Population-level scalars (not per-user, not attributable) for the stats panel.
     max_vel = 0.0
     max_alt = 0.0
@@ -143,7 +135,7 @@ def compute_union():
                     max_vel = v
                 if a is not None and a > max_alt:
                     max_alt = a
-            all_segments.extend(filter_to_segments(pts))
+            segments_by_user.setdefault(user.lower(), []).extend(filter_to_segments(pts))
 
     # Imported history joins under the same recorder-wins rule as the per-user
     # track, so nothing is counted twice on a day the recorder covered.
@@ -155,9 +147,13 @@ def compute_union():
                                       now.timestamp(), covered.get(user.lower(), set()))
             if not fixes:
                 continue
-            all_segments.extend(filter_to_segments(_fix_points(fixes)))
+            segments_by_user.setdefault(user.lower(), []).extend(
+                filter_to_segments(_fix_points(fixes)))
 
-    feature, area_km2 = _segments_to_feature(all_segments)
+    geom, exclusive = track.dissolve_groups(segments_by_user, BUFFER_M, SIMPLIFY_M, OUT_SIMPLIFY_M)
+    feature = dict(_EMPTY_FEATURE) if geom is None else {
+        "type": "Feature", "properties": {}, "geometry": mapping(geom)}
+    all_segments = [seg for segments in segments_by_user.values() for seg in segments]
     # Attach aggregate stats. These are single scalars across the whole
     # population (max speed/altitude anyone reached, combined distance, covered
     # area, countries and US states reached) — no per user breakdown, so nothing here can be traced to an individual.
@@ -167,12 +163,12 @@ def compute_union():
         "max_vel": round(float(max_vel), 1),
         "max_alt": round(float(max_alt), 1),
         "distance_km": round(track.segments_distance_km(all_segments), 1),
-        "area_km2": round(area_km2, 1),
+        "area_km2": round(track.geometry_area_km2(geom), 1),
         "countries": len(visited.countries),
         "us_states": len(visited.us_states),
     }
     log.info("aggregate: done in %.1fs (%d segments)", time.time() - t0, len(all_segments))
-    return feature
+    return feature, exclusive
 
 
 # ---------------------------------------------------------------------------
@@ -206,9 +202,10 @@ def _run_compute():
     """Compute and store the result. Clears the _computing flag when done."""
     global _cache, _computing
     try:
-        feature = compute_union()
+        feature, exclusive = compute_union()
         entry = {
             "geojson": feature,
+            "exclusive": exclusive,
             "computed_at": time.time(),
             "params_fingerprint": PARAMS_FINGERPRINT,
         }
@@ -229,6 +226,12 @@ def _start_background_compute():
             return
         _computing = True
     threading.Thread(target=_run_compute, daemon=True).start()
+
+
+def exclusive_share(username):
+    """Fraction of the cached shape only this account has driven, or None when
+    it has no roads in the shape. Call once get_cached_or_compute is ready."""
+    return _cache["exclusive"].get(username.lower())
 
 
 def etag():

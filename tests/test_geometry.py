@@ -21,11 +21,23 @@ def test_buffer_union_of_short_line_has_expected_area():
     assert abs(area - expected_corridor_km2(1.0, 100)) / expected_corridor_km2(1.0, 100) < 0.05
 
 
-def test_dissolve_segments_area_matches_buffer_polylines():
-    geom, area = track.dissolve_segments([LINE], 100, 0, 0)
-    assert geom is not None
+def test_dissolve_groups_area_matches_buffer_polylines():
+    geom, _ = track.dissolve_groups({"a": [LINE]}, 100, 0, 0)
+    area = track.geometry_area_km2(geom)
     assert abs(area - expected_corridor_km2(1.0, 100)) / expected_corridor_km2(1.0, 100) < 0.05
-    assert track.dissolve_segments([], 100, 15, 30) == (None, 0.0)
+    assert track.dissolve_groups({"a": []}, 100, 15, 30) == (None, {})
+
+
+def test_exclusive_share_leaves_out_what_others_cover():
+    def east(km_from, km_to):
+        return [(km_from / 111.319, 0.0), (km_to / 111.319, 0.0)]
+
+    _, shares = track.dissolve_groups(
+        {"a": [east(0, 60)], "b": [east(40, 100)], "c": [east(45, 55)], "d": []}, 100, 0, 0)
+    assert set(shares) == {"a", "b", "c"}
+    assert abs(shares["a"] - 0.4) < 0.01
+    assert abs(shares["b"] - 0.4) < 0.01
+    assert shares["c"] < 1e-6
 
 
 def test_overlapping_lines_dissolve_without_double_counting():
