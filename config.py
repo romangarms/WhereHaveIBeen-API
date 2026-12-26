@@ -28,6 +28,11 @@ class Config:
     DEMO_USERS = frozenset(
         u.strip().lower() for u in os.getenv('DEMO_USERS', 'appreview').split(',') if u.strip())
 
+    # Accounts allowed to read everyone's data through /api/admin/*.
+    ADMIN_USERS = frozenset(
+        u.strip().lower() for u in os.getenv('ADMIN_USERS', '').split(',') if u.strip())
+    ACTIVITY_DB_PATH = os.getenv('ACTIVITY_DB_PATH', '/data/activity.db')
+
     # Logging
     LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
 
@@ -36,6 +41,8 @@ class Config:
     RECORDER_URL = os.getenv('RECORDER_URL', 'http://owntracks-recorder:8083')
     RECORDER_TIMEOUT = int(os.getenv('RECORDER_TIMEOUT', 60))
     RECORDER_AUTH = os.getenv('RECORDER_AUTH', '')
+    # The recorder's /store folder, mounted here so a deleted account's history can go too.
+    RECORDER_STORE_DIR = os.getenv('RECORDER_STORE_DIR', '/recorder-store')
     # Time range + windowing (recorder has no offset pagination; we page by time).
     AGGREGATE_FROM = os.getenv('AGGREGATE_FROM', '2024-08-01')
     AGGREGATE_WINDOW_DAYS = int(os.getenv('AGGREGATE_WINDOW_DAYS', 30))

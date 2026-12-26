@@ -12,14 +12,17 @@ import logging
 import os
 import re
 import time
-from flask import Flask, Response, request, jsonify
-from datetime import datetime
+from flask import Flask, Response, g, request, jsonify
+from datetime import datetime, timezone
 
 # Import our modules
 from config import Config
 
 from models import db, User
 from auth import hash_password, password_matches, validate_password
+import account_data
+import activity
+import admin
 import aggregate
 import google_photos
 import google_timeline
@@ -84,6 +87,14 @@ def rate_limit_check(ip, endpoint, max_attempts=5, window_minutes=15):
         return True, ""
 
 
+def _rejection(user):
+    return activity.WRONG_PASSWORD if user else activity.UNKNOWN_USER
+
+
+def _record_sign_in(username, outcome, kind):
+    activity.record(username, outcome, kind, request.headers.get('User-Agent', ''))
+
+
 def _basic_auth_user():
     """
     Decode an HTTP Basic Authorization header and return the matching active
@@ -104,6 +115,7 @@ def _basic_auth_user():
         return None
     user = User.find(username)
     if not user or not password_matches(password, user.password_hash):
+        _record_sign_in(username, _rejection(user), activity.VIEW)
         return None
     return user
 
@@ -116,7 +128,18 @@ def _require_user():
         resp.headers['WWW-Authenticate'] = 'Basic realm="WhereHaveIBeen"'
         return None, (resp, 401)
     if not user.is_active:
+        _record_sign_in(user.username, activity.INACTIVE, activity.VIEW)
         return None, (jsonify({"error": "Account inactive"}), 403)
+    _record_sign_in(user.username, activity.OK, activity.VIEW)
+    return user, None
+
+
+def _require_admin():
+    user, denied = _require_user()
+    if denied:
+        return None, denied
+    if user.username.lower() not in Config.ADMIN_USERS:
+        return None, (jsonify({"error": "Admin access required"}), 403)
     return user, None
 
 
@@ -188,6 +211,10 @@ def _me_endpoint(kind):
     user, denied = _require_user()
     if denied:
         return denied
+    return _computed_response(kind, user)
+
+
+def _computed_response(kind, user):
     try:
         spec = _parse_me_args(user, kind)
     except _BadRequest as e:
@@ -402,6 +429,146 @@ def wrapped_group():
     return _wrapped_response(status, value, "group", user.username)
 
 
+# ---------------------------------------------------------------------------
+# Admin panel: read-only, for the accounts in ADMIN_USERS
+# ---------------------------------------------------------------------------
+ADMIN_MAX_RANGE_S = 7 * admin.DAY_S
+
+
+def _admin_json(body):
+    resp = jsonify(body)
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+def _admin_target(username):
+    """(user, None) for an admin caller and an existing account, else (None, error)."""
+    caller, denied = _require_admin()
+    if denied:
+        return None, denied
+    user = User.find(username)
+    if user is None:
+        return None, (jsonify({"error": "No such account"}), 404)
+    g.admin = caller.username
+    return user, None
+
+
+def _log_locations_viewed(user, what):
+    app.logger.info(f"admin: {g.admin} viewed {what} of {user.username}")
+
+
+def _admin_row(user, reports, sign_ins, since):
+    own = [s for s in sign_ins if s["username"] == user.username.lower()]
+    created = user.created_at.replace(tzinfo=timezone.utc)
+    return {
+        "username": user.username,
+        "created_at": int(created.timestamp()),
+        "is_active": user.is_active,
+        "demo": user.username.lower() in Config.DEMO_USERS,
+        "devices": reports,
+        "sign_ins": own,
+        # Without the recorder "no data" would be a wrong diagnosis.
+        "problems": None if reports is None else admin.diagnose(
+            user.is_active, reports, own, max(since, created.timestamp()), time.time()),
+    }
+
+
+@app.route('/api/admin/users', methods=['GET'])
+def admin_users():
+    """Every account's health, and rejected sign-ins for names that don't exist."""
+    _, denied = _require_admin()
+    if denied:
+        return denied
+    sign_ins, since = activity.load()
+    users = User.query.order_by(User.created_at.desc()).all()
+    names = {u.username.lower() for u in users}
+    reports = None
+    try:
+        reports = {}
+        for row in recorder.last_fixes_all():
+            reports.setdefault(str(row.get("username", "")).lower(), []).append(admin.last_report(row))
+    except recorder.RecorderError as e:
+        app.logger.error(f"admin: recorder error: {e}")
+        reports = None
+    return _admin_json({
+        "recorder_ok": reports is not None,
+        "sign_ins_since": since,
+        "users": [_admin_row(u, None if reports is None else reports.get(u.username.lower(), []),
+                             sign_ins, since) for u in users],
+        "unknown_sign_ins": [
+            dict(s, similar_to=admin.similar_username(s["username"], [u.username for u in users]))
+            for s in sign_ins if s["username"] not in names][:50],
+        "recorder_only": sorted(set(reports or {}) - names),
+    })
+
+
+@app.route('/api/admin/users/<username>', methods=['GET'])
+def admin_user(username):
+    user, denied = _admin_target(username)
+    if denied:
+        return denied
+    sign_ins, since = activity.load()
+    try:
+        name = user.username.lower()
+        reports = [admin.last_report(r) for r in recorder.last_fixes(name)] \
+            if recorder.list_devices(name) else []
+    except recorder.RecorderError as e:
+        app.logger.error(f"admin: recorder error for {user.username}: {e}")
+        reports = None
+    return _admin_json(dict(_admin_row(user, reports, sign_ins, since),
+                            sign_ins_since=since, imports=_import_rows(user.username)))
+
+
+@app.route('/api/admin/users/<username>/fixes', methods=['GET'])
+def admin_fixes(username):
+    """
+    Raw recorder data for up to 7 days (default: the last 24 hours), before any
+    filtering. Positions are only included with rows=1.
+    """
+    user, denied = _admin_target(username)
+    if denied:
+        return denied
+    args = request.args
+    try:
+        to_ts = track_cache.parse_iso(args['to']) if args.get('to') else time.time()
+        from_ts = track_cache.parse_iso(args['from']) if args.get('from') else to_ts - admin.DAY_S
+    except ValueError as e:
+        return jsonify({"error": f"Invalid from/to: {e}"}), 400
+    if not 0 < to_ts - from_ts <= ADMIN_MAX_RANGE_S:
+        return jsonify({"error": "The range must be between 0 and 7 days"}), 400
+
+    # The recorder reads from/to at minute granularity.
+    start, end = (datetime.fromtimestamp(ts, timezone.utc) for ts in (from_ts - 60, to_ts + 60))
+    by_device = {}
+    try:
+        for device in _user_devices(user):
+            by_device[device] = [
+                p for p in recorder.fetch_points(user.username.lower(), device, start, end)
+                if p.get("tst") is not None and p.get("lat") is not None
+                and p.get("lon") is not None and from_ts <= p["tst"] <= to_ts]
+    except recorder.RecorderError as e:
+        app.logger.error(f"admin: recorder error for {user.username}: {e}")
+        return jsonify({"error": "Location recorder unavailable"}), 502
+    body = {"from": int(from_ts), "to": int(to_ts), "timezone": Config.WRAPPED_TZ,
+            "devices": admin.summarize(by_device, wrapped.tz())}
+    if args.get('rows') == '1':
+        body["fixes"] = admin.fix_rows(by_device)
+        _log_locations_viewed(user, f"raw fixes {body['from']}-{body['to']}")
+    return _admin_json(body)
+
+
+@app.route('/api/admin/users/<username>/track', methods=['GET'])
+def admin_track(username):
+    """The account's own /api/me/track response."""
+    user, denied = _admin_target(username)
+    if denied:
+        return denied
+    resp = app.make_response(_computed_response('track', user))
+    if resp.status_code in (200, 304):
+        _log_locations_viewed(user, "the map")
+    return resp
+
+
 @app.errorhandler(413)
 def too_large(_e):
     limit_mb = Config.IMPORT_MAX_BYTES // (1024 * 1024)
@@ -489,8 +656,13 @@ def auth_verify():
     import base64
 
     auth_header = request.headers.get('Authorization', '')
+    is_upload = request.headers.get('X-Forwarded-Uri', '').startswith('/pub')
+    kind = activity.UPLOAD if is_upload else activity.VIEW
 
     if not auth_header.startswith('Basic '):
+        if is_upload:
+            # OwnTracks names its user here even with authentication turned off.
+            _record_sign_in(request.headers.get('X-Limit-U', ''), activity.NO_CREDENTIALS, kind)
         return '', 401
 
     try:
@@ -511,11 +683,13 @@ def auth_verify():
 
     if not user or not password_matches(password, user.password_hash):
         app.logger.warning(f"ForwardAuth: Failed auth for username: {username}")
+        _record_sign_in(username, _rejection(user), kind)
         return '', 401
 
     # Check if user is active
     if not user.is_active:
         app.logger.warning(f"ForwardAuth: Inactive user attempted auth: {username}")
+        _record_sign_in(username, activity.INACTIVE, kind)
         return '', 401
 
     # Per-user data isolation.
@@ -549,9 +723,11 @@ def auth_verify():
                 f"ForwardAuth: {username} denied cross-account read "
                 f"(uri={forwarded_uri!r})"
             )
+            _record_sign_in(username, activity.CROSS_ACCOUNT, kind)
             return '', 403
 
     app.logger.debug(f"ForwardAuth: Successful auth for user: {username}")
+    _record_sign_in(username, activity.OK, kind)
 
     # Return 200 with X-Forwarded-User header for downstream services
     response = app.make_response('')
@@ -627,8 +803,10 @@ def register():
         return jsonify({"error": "Device name must be 1-50 characters"}), 400
 
     # Check if user already exists
-    existing_user = User.find(username)
-    if existing_user:
+    # A free admin name (its account was deleted) must not be up for grabs.
+    # Nor may a new account inherit history left behind under its name.
+    if (User.find(username) or username.lower() in Config.ADMIN_USERS
+            or account_data.exists(username)):
         return jsonify({"error": "Username already exists"}), 400
 
     try:
@@ -673,15 +851,24 @@ def delete_account():
     if not user or not password_matches(password, user.password_hash):
         return jsonify({"error": "Invalid credentials"}), 401
 
+    was_active = user.is_active
     try:
+        # Turns the phone away first, or an upload could recreate the files.
+        user.is_active = False
+        db.session.commit()
+        account_data.delete(user.username)
         db.session.delete(user)
         db.session.commit()
+        activity.forget(username)
         app.logger.info(f"User deleted their account: {username}")
         return jsonify({"message": "Account deleted successfully"}), 200
     except Exception as e:
-        app.logger.error(f"Delete account error: {e}")
+        app.logger.error(f"Delete account error for {username}: {e}")
         db.session.rollback()
-        return jsonify({"error": "Failed to delete account"}), 500
+        user.is_active = was_active
+        db.session.commit()
+        return jsonify({"error": "Couldn't delete all of your data, so your account is still "
+                                 "open. Please try again."}), 500
 
 
 def init_db():

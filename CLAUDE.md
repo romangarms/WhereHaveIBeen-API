@@ -149,6 +149,9 @@ All via environment variables (see `.env.example`):
 | `TRACK_MIN_REFRESH_SECONDS` | `15` | Open-ended entries validated this recently skip the `/api/0/last` freshness probe. Responses carry `ETag` + `Cache-Control: private, no-cache`; `If-None-Match` gets a `304`. |
 | `IMPORT_DIR` | `/data/imports` | Imported history (`<dir>/<username>/<id>.pkl` + `.json` meta). On the `/data` volume. |
 | `IMPORT_MAX_BYTES` | `64 MB` | Cap on one uploaded export; the body is decoded in memory. |
+| `RECORDER_STORE_DIR` | `/recorder-store` | The recorder's `/store`, mounted read-write. Without it account deletion answers `500` rather than leave history behind. |
+| `ADMIN_USERS` | *(empty)* | Comma-separated accounts allowed to read everyone's data through `/api/admin/*`. Empty means nobody. These names cannot be registered. |
+| `ACTIVITY_DB_PATH` | `/data/activity.db` | Accepted and rejected sign-ins per username (`activity.py`). Safe to delete; it only loses troubleshooting history. |
 | `WRAPPED_TZ` | `America/Los_Angeles` | Day/month/year boundaries for the year in review. |
 | `WRAPPED_TTL_SECONDS` | `21600` | A summary of the current year is served this long, then refreshed in the background (stale served meanwhile). Past years never expire. |
 | `WRAPPED_MIN_GROUP` | `3` | Group figures with fewer contributing accounts are withheld (`null`). |
@@ -166,6 +169,33 @@ All via environment variables (see `.env.example`):
 - **Imported history (`/api/me/imports/*`)** — `google_timeline.py` turns a Google Maps Timeline export into Fixes (timelinePath first; visit/activity places only for spans no path point covers, since those are often hundreds of km off; single-point spikes dropped). `imports.py` keeps each upload as its own file pair, so any one can be deleted without touching the rest, and combines them only in `load_fixes` (per source, the fullest file for each UTC day); `track_cache.update` feeds them as a pseudo-device `import:<source>` after the recorder fixes, skipping any UTC day the recorder has a fix on, so OwnTracks always wins on overlap. The import fingerprint is part of every cache key, so an upload or delete starts fresh entries; imported fixes carry no vel/alt and rely on the 100 km jump rule for flights.
 - **Demo accounts (`DEMO_USERS`, default `appreview`)** — the App Store review account holds made-up history. It works like any account, but `aggregate.compute_union`, the Wrapped group totals and `/api/stats` skip it.
 - **One device per hour, picked automatically** — an account's devices are usually several apps on one phone (the iOS app uploads as `whib-*`, OwnTracks as whatever the user chose), and any of them can go dark for hours. `recorder.pick_sources` uses, in each UTC hour, the device with the most distinct accurate fixes; `whib-*` only breaks ties. There is no `device` parameter (one sent by an old client is ignored). `track_cache.update`, `wrapped.compute_personal` and `aggregate.compute_union` all merge the winners into one timeline before drawing, because a tracker joins the fixes around a gap with a straight line: separate per-device trackers would draw one across every stretch another device covered. In an open-ended cache entry an hour is folded in once it has been over for `SETTLE_S` (30 min); newer fixes wait in `entry.pending`, chosen afresh on each update and drawn on top by `payload`. `entry.sources` keeps the winning rank per folded hour, and each device is re-read from its own newest fix, so a late backlog that changes a folded hour raises `StaleEntry` and the entry is rebuilt from scratch. Closed ranges decide immediately.
+
+## Deleting an account
+
+`account_data.delete` removes the user's folder from every kind of data in the
+recorder store, plus imports, track cache and Wrapped; then the all-users shape
+and group totals are recomputed. The account is deactivated first so its phone
+cannot recreate the files, and the `users` row goes last so a failure can be
+retried. Registration refuses a name that still has data on disk. Backups under
+`~/owntracks/backups` are not touched.
+
+## Admin endpoints
+
+`/api/admin/*` is read-only and limited to `ADMIN_USERS` by `_require_admin()`.
+Each view of positions is logged as `admin: <caller> viewed <what> of <account>`.
+
+- `GET /api/admin/users` — each account's last report per device, sign-ins and
+  `problems` (`admin.diagnose`), rejected sign-ins for unknown usernames with
+  the closest real one, and `recorder_only` names (data without an account).
+- `GET /api/admin/users/<name>` — the same for one account, plus its imports.
+- `GET /api/admin/users/<name>/fixes?from&to` — data quality per device and day
+  over at most 7 days. `rows=1` adds the newest raw fixes; it and `track` are the
+  only admin responses with positions.
+- `GET /api/admin/users/<name>/track` — that account's `/api/me/track`.
+
+`activity.py` records one row per (username, outcome, upload/view) from
+`/auth/verify` and `_require_user()`, because container logs are lost on every
+deploy. Recording must never fail a request.
 
 ## Year in review ("Wrapped")
 

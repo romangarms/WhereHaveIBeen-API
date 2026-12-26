@@ -329,6 +329,20 @@ def clear_user(username):
             _write_index(username)
 
 
+def forget_user(username):
+    """Drop what is held in memory for an account whose files are gone."""
+    with _meta_lock:
+        for name in [n for n in _indexes if n.lower() == username.lower()]:
+            del _indexes[name]
+        for key, entry in list(_entries.items()):
+            if entry.spec.username.lower() == username.lower():
+                _entries.pop(key, None)
+
+
+def is_computing(username):
+    return any(e.spec.username.lower() == username.lower() for e in list(_computing.values()))
+
+
 def _evict_locked(username, keep):
     idx = _index(username)
     while len(idx) > MAX_ENTRIES_PER_USER:

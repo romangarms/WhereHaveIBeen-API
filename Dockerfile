@@ -11,6 +11,9 @@ COPY app.py .
 COPY config.py .
 COPY models.py .
 COPY auth.py .
+COPY account_data.py .
+COPY activity.py .
+COPY admin.py .
 COPY aggregate.py .
 COPY recorder.py .
 COPY point_cache.py .

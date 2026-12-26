@@ -6,6 +6,9 @@ os.environ["DATABASE_PATH"] = os.path.join(_TMP, "users.db")
 os.environ["TRACK_CACHE_DIR"] = os.path.join(_TMP, "tracks")
 os.environ["IMPORT_DIR"] = os.path.join(_TMP, "imports")
 os.environ["AGGREGATE_CACHE_PATH"] = os.path.join(_TMP, "aggregate.json")
+os.environ["RECORDER_STORE_DIR"] = os.path.join(_TMP, "store")
+os.makedirs(os.path.join(_TMP, "store", "rec"))
+os.environ["ACTIVITY_DB_PATH"] = os.path.join(_TMP, "activity.db")
 os.environ["RECORDER_URL"] = "http://127.0.0.1:9"
 os.environ["RECORDER_TIMEOUT"] = "1"
 

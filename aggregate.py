@@ -66,6 +66,7 @@ _EMPTY_FEATURE = {"type": "Feature", "properties": {"empty": True}, "geometry": 
 _cache = None            # dict: {"geojson", "exclusive", "computed_at", "params_fingerprint"}
 _lock = threading.Lock()
 _computing = False        # True while a (foreground or background) compute runs
+_again = False            # the running compute read data that has since been deleted
 
 log = logging.getLogger("aggregate")
 
@@ -200,7 +201,7 @@ def _save_cache(entry):
 
 def _run_compute():
     """Compute and store the result. Clears the _computing flag when done."""
-    global _cache, _computing
+    global _cache, _computing, _again
     try:
         feature, exclusive = compute_union()
         entry = {
@@ -216,6 +217,9 @@ def _run_compute():
     finally:
         with _lock:
             _computing = False
+            again, _again = _again, False
+        if again:
+            _start_background_compute()
 
 
 def _start_background_compute():
@@ -226,6 +230,16 @@ def _start_background_compute():
             return
         _computing = True
     threading.Thread(target=_run_compute, daemon=True).start()
+
+
+def recompute():
+    """Replace the shape in the background; the current one is served until then."""
+    global _again
+    with _lock:
+        if _computing:
+            _again = True
+            return
+    _start_background_compute()
 
 
 def exclusive_share(username):

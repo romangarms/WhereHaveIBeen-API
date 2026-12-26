@@ -96,6 +96,8 @@ services:
       - DATABASE_PATH=/data/users.db
     volumes:
       - ./usermanagement-data:/data
+      # Lets account deletion remove the location history too
+      - ./owntracks-recorder/store:/recorder-store
     restart: unless-stopped
     labels:
       - traefik.enable=true

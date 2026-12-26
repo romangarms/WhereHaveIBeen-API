@@ -17,6 +17,7 @@ between fixes instead of requiring checkpoints.
 """
 
 import bisect
+import glob
 import json
 import logging
 import math
@@ -1191,6 +1192,22 @@ def _compute_group(progress, accounts, year):
 
 def load_group(year):
     return _read(_group_path(year))
+
+
+def clear_group():
+    """Drop the stored group totals of every year; they are recomputed on demand."""
+    for path in glob.glob(os.path.join(CACHE_DIR, "_group", "wrapped-*.json")):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def is_computing(username):
+    """True while this account's summary, or a group total that may include it, is computed."""
+    prefix = f"personal:{username}:".lower()
+    with _lock:
+        return any(k.startswith("group:") or k.lower().startswith(prefix) for k in _running)
 
 
 def get_group(accounts_fn, year, refresh=False):

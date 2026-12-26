@@ -107,6 +107,12 @@ def last_fixes(user):
     return rows if isinstance(rows, list) else []
 
 
+def last_fixes_all():
+    """last_fixes for every user at once; rows carry `username` in lowercase."""
+    rows = get("/api/0/last")
+    return rows if isinstance(rows, list) else []
+
+
 def list_rec_months(user, device):
     """Months with stored data for a device, as (year, month) tuples, ascending."""
     try:

@@ -132,6 +132,10 @@ def _forget(username):
     _combined.cache_clear()
 
 
+def forget_user(username):
+    _forget(username)
+
+
 def add(username, source, fixes, meta, name=None):
     """Store a new import next to the existing ones. Returns its metadata."""
     if source not in SOURCES:

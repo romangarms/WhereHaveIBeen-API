@@ -164,7 +164,8 @@ Content-Type: application/json
 ```
 
 **Response:**
-- `200`: Account deleted successfully
+- `200`: Account deleted, with its location history, imports and computed maps
+- `500`: Something could not be removed; the account stays open so it can be retried
 - `400`: Missing fields
 - `401`: Invalid credentials
 
